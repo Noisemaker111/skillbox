@@ -4,6 +4,11 @@
 Self\-hosted, versioned skills library for AI agents\. MCP, scoped clients, and optional Jev recommendations\.
 <!-- readme-sync:repo:end -->
 
+> **Blood rewrite (this fork's `blood-server` branch):** a drop-in native Blood server lives in
+> [`blood/`](blood/README.md) — same Postgres schema and startup migrations, HTTP/MCP API, static
+> UI and env vars. Run instructions, parity suites, raw benchmark data, charts and caveats are in
+> [`blood/README.md`](blood/README.md).
+
 <!-- readme-sync:header:start -->
 <p>
   <a href="https://kitze.io/?ref=kitze%2Fskillbox"><img src="https://unavatar.io/x/thekitze" align="left" hspace="12" width="64" height="64" alt="Kitze"></a>

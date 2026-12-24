@@ -7,11 +7,16 @@ assets, same env vars. The React/Vite UI is unchanged and still built with `bun 
 ## Run
 
 ```bash
-# from the repo root
-blood build --release -o skillbox-server
+# from the repo root: build the unchanged React/Vite UI into dist/
+bun install && bun run build
+
+# build the Blood server (binary lands in blood/)
+cd blood && blood build --release -o skillbox-server && cd ..
+
+# run from the repo root so dist/, bootstrap/ and cli/ resolve
 DATABASE_URL='postgres://skillbox:...@127.0.0.1:5432/skillbox?sslmode=disable' \
 SKILLBOX_ADMIN_TOKEN='...' SKILLBOX_ORIGIN='http://127.0.0.1:4791' PORT=4791 \
-./skillbox-server
+./blood/skillbox-server
 ```
 
 - Startup validates `SKILLBOX_ADMIN_TOKEN` (>= 32 chars), runs the full Drizzle-equivalent
