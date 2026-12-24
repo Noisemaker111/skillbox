@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Skillbox server — Blood vs Bun</title>
+<style>
+  *{box-sizing:border-box}
+  .page{
+    font-family:var(--font-sans,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif);
+    color:var(--foreground,#f7f1e3);font-size:13px;line-height:1.55;
+    display:flex;flex-direction:column;gap:13px;max-width:100%;
+  }
+  .mono{font-family:var(--font-mono,ui-monospace,SFMono-Regular,Menlo,Consolas,monospace)}
+  .hero{display:flex;flex-direction:column;gap:6px}
+  .eyebrow{
+    font:600 10px/1.3 var(--font-mono,ui-monospace,monospace);
+    letter-spacing:.13em;text-transform:uppercase;color:var(--chart-2,#2dd4bf);
+  }
+  h1{margin:0;font-size:24px;line-height:1.15;letter-spacing:-.02em;font-weight:680}
+  .lede{margin:0;color:var(--muted-foreground,#8fa999);font-size:12.8px;line-height:1.56;max-width:88ch}
+  .lede b{color:var(--foreground,#f7f1e3);font-weight:640}
+
+  .sec-head{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;margin-bottom:6px}
+  .sec-head .num{font:700 10px/1 var(--font-mono,ui-monospace,monospace);color:var(--chart-2,#2dd4bf);letter-spacing:.08em}
+  .sec-head h2{margin:0;font-size:16px;line-height:1.2;font-weight:660;letter-spacing:-.01em}
+  .sec-head .hint{font-size:11px;color:var(--muted-foreground,#8fa999);margin-left:auto}
+
+  .card{
+    background:var(--card,#0d1b13);border:1px solid var(--border,#243d2f);
+    border-radius:var(--radius,10px);padding:12px 14px 10px;
+  }
+  .card-head{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;margin-bottom:6px}
+  .card-head h3{margin:0;font-size:12.5px;font-weight:660}
+  .card-head .hint{font-size:10.5px;color:var(--muted-foreground,#8fa999);margin-left:auto}
+  .legend{display:inline-flex;align-items:center;gap:5px;font-size:10.2px;color:var(--muted-foreground,#8fa999);margin-left:4px}
+  .legend i{width:8px;height:8px;border-radius:2px;display:inline-block}
+  .legend i.b{background:var(--muted-foreground,#8fa999);opacity:.62}
+  .legend i.l{background:var(--chart-2,#2dd4bf);margin-left:5px}
+  .scroll{overflow-x:auto}
+  .scroll svg{display:block;width:100%;min-width:560px;height:auto}
+  svg text{font-family:var(--font-sans,ui-sans-serif,system-ui,sans-serif)}
+  svg text.mono{font-family:var(--font-mono,ui-monospace,monospace)}
+
+  .metrics{display:grid;grid-template-columns:minmax(0,1fr);gap:8px}
+  .metric{
+    background:var(--card,#0d1b13);border:1px solid var(--border,#243d2f);
+    border-radius:var(--radius,10px);padding:10px 13px;display:flex;flex-direction:column;gap:5px;min-width:0;
+  }
+  .m-top{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+  .m-label{font:650 9.5px/1.3 var(--font-mono,ui-monospace,monospace);letter-spacing:.07em;text-transform:uppercase;color:var(--muted-foreground,#8fa999)}
+  .pill{
+    margin-left:auto;font:650 9.8px/1.2 var(--font-mono,ui-monospace,monospace);
+    color:var(--chart-2,#2dd4bf);background:var(--secondary,#16291e);
+    border:1px solid var(--border,#243d2f);border-radius:999px;padding:1px 7px;white-space:nowrap;
+  }
+  .bars{display:flex;flex-direction:column;gap:4px}
+  .brow{display:grid;grid-template-columns:37px minmax(0,1fr) 66px;align-items:center;gap:7px}
+  .who{font-size:10.2px;line-height:1.3;color:var(--muted-foreground,#8fa999);font-weight:600}
+  .who.ours{color:var(--chart-2,#2dd4bf);font-weight:680}
+  .track{height:9px;border-radius:999px;background:var(--secondary,#16291e);overflow:hidden}
+  .fill{height:100%;border-radius:999px;min-width:3px}
+  .fill.ours{background:var(--chart-2,#2dd4bf)}
+  .fill.base{background:var(--muted-foreground,#8fa999);opacity:.62}
+  .val{font:600 10.5px/1.3 var(--font-mono,ui-monospace,monospace);text-align:right;color:var(--foreground,#f7f1e3);white-space:nowrap}
+  .note{font-size:10.3px;line-height:1.36;color:var(--muted-foreground,#8fa999)}
+  .tag{
+    display:inline-block;font:650 8.4px/1.3 var(--font-mono,ui-monospace,monospace);letter-spacing:.04em;
+    text-transform:uppercase;color:var(--chart-3,#fbbf24);background:var(--secondary,#16291e);
+    border:1px solid var(--border,#243d2f);border-radius:4px;padding:0 5px;margin-right:4px;white-space:nowrap;
+    vertical-align:1px;
+  }
+  code{
+    font-family:var(--font-mono,ui-monospace,SFMono-Regular,Menlo,Consolas,monospace);
+    font-size:10.5px;background:var(--secondary,#16291e);border:1px solid var(--border,#243d2f);
+    border-radius:4px;padding:0 4px;color:var(--foreground,#f7f1e3);white-space:nowrap;
+  }
+
+  .links{
+    display:flex;flex-wrap:wrap;align-items:center;gap:4px 7px;
+    font-size:11.5px;color:var(--muted-foreground,#8fa999);
+  }
+  .links a{color:var(--chart-2,#2dd4bf);text-decoration:none;border-bottom:1px solid var(--border,#243d2f);padding-bottom:1px}
+  .links a:hover{border-bottom-color:var(--chart-2,#2dd4bf)}
+  .links .sep{color:var(--border,#243d2f)}
+
+  @media (min-width:640px){
+    .metrics{grid-template-columns:repeat(2,minmax(0,1fr))}
+  }
+</style>
+</head>
+<body>
+<div class="page">
+
+  <header class="hero">
+    <div class="eyebrow">Skillbox server · Blood rewrite vs Bun · local bench</div>
+    <h1>Same Skillbox, rewritten in Blood.</h1>
+    <p class="lede">A drop-in Blood rewrite of stock Bun Skillbox — same Postgres schema and migrations, HTTP/MCP API, static UI and env vars. On one 8-core box with identical seeded Postgres copies and the same 1,200-request HTTP+MCP workload (3 alternating rounds, 16 clients), Blood did <b>2.6× the throughput</b> with <b>~1/10th the server CPU</b> and <b>~1/24th the peak memory</b>, and started <b>7.6× faster</b>. Same parsed JSON on 8/8 endpoints (1/8 byte-identical); a warm-cache, read-heavy local test on a shared host — not a proof for writes or production scale.</p>
+  </header>
+
+  <section>
+    <div class="sec-head">
+      <span class="num">01</span><h2>What the paired rounds showed</h2>
+      <span class="hint">same 1,200-request workload · 16 clients · 3 alternating rounds</span>
+    </div>
+
+    <div class="card" style="margin-bottom:8px">
+      <div class="card-head">
+        <h3>Throughput · each paired round</h3>
+        <span class="legend"><i class="b"></i>Bun <i class="l"></i>Blood</span>
+        <span class="hint">req/s · higher is better</span>
+      </div>
+      <div class="scroll">
+        <svg viewBox="0 0 700 190" role="img" aria-label="Grouped bar chart of throughput by paired round. Round 1, Bun then Blood: Bun 256 req/s, Blood 661 req/s. Round 2, Blood then Bun: Blood 632 req/s, Bun 245 req/s. Round 3, Bun then Blood: Bun 270 req/s, Blood 694 req/s." xmlns="http://www.w3.org/2000/svg">
+          <!-- grid + y labels -->
+          <g stroke="var(--border,#243d2f)" stroke-width="1" stroke-dasharray="3 4" opacity="0.8">
+            <line x1="46" y1="150" x2="690" y2="150"/>
+            <line x1="46" y1="112.3" x2="690" y2="112.3"/>
+            <line x1="46" y1="74.6" x2="690" y2="74.6"/>
+            <line x1="46" y1="36.9" x2="690" y2="36.9"/>
+          </g>
+          <line x1="46" y1="150" x2="690" y2="150" stroke="var(--muted-foreground,#8fa999)" stroke-width="1" opacity="0.6"/>
+          <g class="mono" font-size="8.4" fill="var(--muted-foreground,#8fa999)" text-anchor="end">
+            <text x="40" y="153">0</text>
+            <text x="40" y="115.3">200</text>
+            <text x="40" y="77.6">400</text>
+            <text x="40" y="39.9">600</text>
+          </g>
+          <text x="46" y="13" class="mono" font-size="8.4" fill="var(--muted-foreground,#8fa999)">req/s</text>
+
+          <!-- round 1: Bun 256.4, Blood 660.9 -->
+          <rect x="113" y="101.65" width="44" height="48.35" rx="4" fill="var(--muted-foreground,#8fa999)" opacity="0.62"/>
+          <rect x="167" y="25.37" width="44" height="124.63" rx="4" fill="var(--chart-2,#2dd4bf)"/>
+          <text x="135" y="95.5" text-anchor="middle" class="mono" font-size="9.4" fill="var(--muted-foreground,#8fa999)">256</text>
+          <text x="189" y="19.5" text-anchor="middle" class="mono" font-size="9.6" font-weight="700" fill="var(--foreground,#f7f1e3)">661</text>
+          <text x="162" y="168" text-anchor="middle" font-size="9.8" fill="var(--muted-foreground,#8fa999)">Round 1 · Bun → Blood</text>
+
+          <!-- round 2: Bun 245.2, Blood 632.4 -->
+          <rect x="322" y="103.76" width="44" height="46.24" rx="4" fill="var(--muted-foreground,#8fa999)" opacity="0.62"/>
+          <rect x="376" y="30.75" width="44" height="119.25" rx="4" fill="var(--chart-2,#2dd4bf)"/>
+          <text x="344" y="97.5" text-anchor="middle" class="mono" font-size="9.4" fill="var(--muted-foreground,#8fa999)">245</text>
+          <text x="398" y="24.8" text-anchor="middle" class="mono" font-size="9.6" font-weight="700" fill="var(--foreground,#f7f1e3)">632</text>
+          <text x="371" y="168" text-anchor="middle" font-size="9.8" fill="var(--muted-foreground,#8fa999)">Round 2 · Blood → Bun</text>
+
+          <!-- round 3: Bun 270.1, Blood 693.6 -->
+          <rect x="531" y="99.07" width="44" height="50.93" rx="4" fill="var(--muted-foreground,#8fa999)" opacity="0.62"/>
+          <rect x="585" y="19.21" width="44" height="130.79" rx="4" fill="var(--chart-2,#2dd4bf)"/>
+          <text x="553" y="93" text-anchor="middle" class="mono" font-size="9.4" fill="var(--muted-foreground,#8fa999)">270</text>
+          <text x="607" y="13.5" text-anchor="middle" class="mono" font-size="9.6" font-weight="700" fill="var(--foreground,#f7f1e3)">694</text>
+          <text x="580" y="168" text-anchor="middle" font-size="9.8" fill="var(--muted-foreground,#8fa999)">Round 3 · Bun → Blood</text>
+        </svg>
+      </div>
+    </div>
+
+    <div class="metrics">
+      <div class="metric">
+        <div class="m-top"><span class="m-label">Throughput · 16 clients</span><span class="pill">2.6× faster</span></div>
+        <div class="bars">
+          <div class="brow"><span class="who ours">Blood</span><div class="track"><div class="fill ours" style="width:100%"></div></div><span class="val">662 req/s</span></div>
+          <div class="brow"><span class="who">Bun</span><div class="track"><div class="fill base" style="width:38.8%"></div></div><span class="val">257 req/s</span></div>
+        </div>
+        <div class="note">3-round average. 1,200/1,200 OK on both servers.</div>
+      </div>
+
+      <div class="metric">
+        <div class="m-top"><span class="m-label">Median latency · p50</span><span class="pill">3.1× lower</span></div>
+        <div class="bars">
+          <div class="brow"><span class="who ours">Blood</span><div class="track"><div class="fill ours" style="width:31.8%"></div></div><span class="val">18.8 ms</span></div>
+          <div class="brow"><span class="who">Bun</span><div class="track"><div class="fill base" style="width:100%"></div></div><span class="val">59.0 ms</span></div>
+        </div>
+        <div class="note">Tail p95 65.0 vs 95.4 ms · p99 90.3 vs 115.5 ms.</div>
+      </div>
+
+      <div class="metric">
+        <div class="m-top"><span class="m-label">Server CPU per request</span><span class="pill">9.6× less</span></div>
+        <div class="bars">
+          <div class="brow"><span class="who ours">Blood</span><div class="track"><div class="fill ours" style="width:10.4%"></div></div><span class="val">0.32 ms</span></div>
+          <div class="brow"><span class="who">Bun</span><div class="track"><div class="fill base" style="width:100%"></div></div><span class="val">3.09 ms</span></div>
+        </div>
+        <div class="note">Process CPU ticks ÷ OK requests; excludes Postgres and loadgen.</div>
+      </div>
+
+      <div class="metric">
+        <div class="m-top"><span class="m-label">Peak memory under load</span><span class="pill">24× lighter</span></div>
+        <div class="bars">
+          <div class="brow"><span class="who ours">Blood</span><div class="track"><div class="fill ours" style="width:4.1%"></div></div><span class="val">6.3 MiB</span></div>
+          <div class="brow"><span class="who">Bun</span><div class="track"><div class="fill base" style="width:100%"></div></div><span class="val">153.9 MiB</span></div>
+        </div>
+        <div class="note">Peak PSS every 20 ms · idle PSS 5.8 vs 109.4 MiB · peak RSS 7.9 vs 165.6 MiB.</div>
+      </div>
+
+      <div class="metric">
+        <div class="m-top"><span class="m-label">Fresh process start</span><span class="pill">7.6× faster</span></div>
+        <div class="bars">
+          <div class="brow"><span class="who ours">Blood</span><div class="track"><div class="fill ours" style="width:13.2%"></div></div><span class="val">53 ms</span></div>
+          <div class="brow"><span class="who">Bun</span><div class="track"><div class="fill base" style="width:100%"></div></div><span class="val">405 ms</span></div>
+        </div>
+        <div class="note"><span class="tag">workflow task</span>Fresh process → migrations → <code>/healthz</code> 200. 5 starts: 48–62 vs 387–418 ms. Not throughput.</div>
+      </div>
+
+      <div class="metric">
+        <div class="m-top"><span class="m-label">Runtime on disk</span><span class="pill">91× smaller</span></div>
+        <div class="bars">
+          <div class="brow"><span class="who ours">Blood</span><div class="track"><div class="fill ours" style="width:1.1%"></div></div><span class="val">3.28 MiB</span></div>
+          <div class="brow"><span class="who">Bun</span><div class="track"><div class="fill base" style="width:100%"></div></div><span class="val">299.0 MiB</span></div>
+        </div>
+        <div class="note">Bun = 102.4 MiB runtime + 196.6 MiB <code>node_modules</code>; both also need 880.9 KiB <code>dist/</code>.</div>
+      </div>
+    </div>
+  </section>
+
+  <div class="links">
+    <span>Method, parity suites, raw data, caveats:</span>
+    <a href="file:///C:/Users/Jk101/.t3/scratch/2026-12-24-lookup-kitze-does-he-have-438ff740/skillbox/blood/README.md">README.md</a>
+    <span class="sep">·</span>
+    <a href="file:///C:/Users/Jk101/.t3/scratch/2026-12-24-lookup-kitze-does-he-have-438ff740/skillbox/blood/tools/bench-results.json">bench-results.json</a>
+    <span class="sep">·</span>
+    <a href="file:///C:/Users/Jk101/.t3/scratch/2026-12-24-lookup-kitze-does-he-have-438ff740/skillbox/blood/tools/bench.png">bench.png</a>
+  </div>
+
+</div>
+</body>
+</html>
