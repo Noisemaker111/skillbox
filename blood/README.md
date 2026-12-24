@@ -90,7 +90,8 @@ rounds, warm steady-state after equal warmup; fresh-process startup measured sep
 alternating samples. Workload parity: **8/8 endpoints return semantically identical JSON** for
 both servers (1/8 byte-identical; the rest differ only in JSON key order/whitespace). Host load
 average during timed rounds was 7.55–8.96 on 8 cores (shared dev box); both servers saw the same
-background load in paired rounds.
+background load in paired rounds. Chart: `tools/bench.png` (spec `tools/bench-chart.json`,
+verified by `bench-chart render`).
 
 | | Bun server | Blood server |
 |---|---:|---:|

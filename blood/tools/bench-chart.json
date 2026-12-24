@@ -14,7 +14,7 @@
     "Same-job throughput is warm steady-state after equal warmup; process startup is a separate cold-process workflow task, not request throughput."
   ],
   "provenance": {
-    "commit": "PENDING_LOCAL_COMMIT",
+    "commit": "c89750f93d8b31a8eafa1383ed42275cdcace9ba",
     "command": "python3 tools/bench.py 1200 16 tools/bench-results.json && bench-chart render tools/bench-chart.json --out tools/bench.png --svg tools/bench.svg",
     "capturedAt": "2026-12-24T20:34:13Z",
     "inputs": [
