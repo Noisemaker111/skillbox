@@ -93,6 +93,7 @@ average during timed rounds was 7.55–8.96 on 8 cores (shared dev box); both se
 background load in paired rounds. Chart: `tools/bench.png` (spec `tools/bench-chart.json`,
 verified by `bench-chart render`). Visual explainer: `tools/bench-infographic.html`
 (architecture diagram, how the bench ran, and what is / is not apples-to-apples).
+Post-ready card: `tools/bench-post.png` (source `tools/bench-post.html`, 2400×1350).
 
 | | Bun server | Blood server |
 |---|---:|---:|
