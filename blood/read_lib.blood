@@ -1,0 +1,215 @@
+namespace skillbox_server
+
+fn extract_reference_ids(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let needle: str = "skill://"
+    let bytes: [u8] = text
+    let n: u64 = bytes.len()
+    let pos: u64 = 0u64
+    while pos + 8u64 <= n {
+        let idx: Option<u64> = try { .Some(text.find_from(needle, pos)?) } catch { _ => .None }
+        if idx is .None { break }
+        let at: u64 = idx ?? n
+        let start: u64 = at + 8u64
+        if start + 36u64 <= n {
+            let cand: str = text[start..start + 36u64].clone()
+            if is_uuid(cand) {
+                let low: str = lower_ascii(cand)
+                if !vec_contains(out, low) { out.push(low) }
+                pos = start + 36u64
+            } else {
+                pos = start
+            }
+        } else {
+            break
+        }
+    }
+    out
+}
+
+const REFERENCE_INSTRUCTIONS: str = "Markdown skill://UUID links reference other skills by immutable ID. When you reach a referenced workflow needed for the task, call load_skill with that UUID. Only load relevant targets; track visited IDs to avoid cycles and repeated loads. Unavailable targets may be disabled, missing or outside your permissions; do not bypass that restriction. References do not grant access or automatically execute anything."
+
+fn reference_details(mut c: pg.Conn, p: Principal, text: str) -> str needs { std.sys.Net, std.sys.Poll } fails { ApiErr } {
+    let ids: Vec<str> = extract_reference_ids(text)
+    if ids.len() == 0u64 { return "" }
+    let granted: Vec<str> = authorized_ids(mut c, p)?
+    let out: str = ",\"skillReferences\":["
+    for i in 0..ids.len() {
+        let ref_id: str = ids[i]
+        let q: pg.QueryResult = db_query(mut c,
+            "SELECT id, title, revision, disabled, archived FROM skills WHERE reference_id = $1",
+            [p_text(ref_id.clone())])?
+        if i > 0u64 { out.push(",") }
+        if q.rows.len() > 0u64 {
+            let sid: str = rt_text(q, 0u64, 0u64)
+            let disabled: bool = rt_bool(q, 0u64, 3u64)
+            let permitted: bool = p.role == "admin" || p.all_skills || vec_contains(p.skill_ids, sid) || vec_contains(granted, sid)
+            let allowed: bool = permitted && (p.role == "admin" || !disabled)
+            if allowed {
+                let available: bool = !disabled
+                out.push("{\"referenceId\":${json_str(ref_id)},\"id\":${json_str(sid)},\"title\":${json_str(rt_text(q, 0u64, 1u64))},\"revision\":${json_str(rt_text(q, 0u64, 2u64))},\"disabled\":${json_bool(disabled)},\"archived\":${json_bool(rt_bool(q, 0u64, 4u64))},\"available\":${json_bool(available)}}")
+            } else {
+                out.push("{\"referenceId\":${json_str(ref_id)},\"available\":false}")
+            }
+        } else {
+            out.push("{\"referenceId\":${json_str(ref_id)},\"available\":false}")
+        }
+    }
+    out.push("],\"referenceInstructions\":${json_str(REFERENCE_INSTRUCTIONS)}")
+    out
+}
+
+fn find_skill_md(files: Vec<SkillFile>) -> Option<SkillFile> {
+    for f in files { if f.path == "SKILL.md" { return .Some(f.clone()) } }
+    .None
+}
+
+const PORTABILITY_NOTE: str = "Fetch this exact revision on the execution host with skillbox fetch. Use returned directory as the base for relative references and bundled scripts. Historical absolute machine paths may need host-specific setup; fetching never installs dependencies."
+
+/// Full GET /api/skills/:id response body.
+pub fn load_skill(mut c: pg.Conn, p: Principal, id_in: str, revision: Option<str>) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { ApiErr } {
+    let r: RevisionRow = revision_for(mut c, p, id_in, revision)?
+    let files: Vec<SkillFile> = files_from_json(r.files_json)
+    let md: SkillFile = match find_skill_md(files) {
+        .Some(f) => f,
+        .None => fail ApiErr.Internal,
+    }
+    let instructions: str = file_text(md) ?? ""
+    let q: pg.QueryResult = db_query(mut c,
+        "SELECT reference_id FROM skills WHERE id = $1",
+        [p_text(r.skill_id.clone())])?
+    if q.rows.len() == 0u64 { fail problem(404u16, "Skill or revision not found") }
+    let ref_id_cur: str = rt_text(q, 0u64, 0u64)
+    let meta_patched: str = r.metadata_json.clone()
+    let _ = record_event(mut c, p, "load", .Some(r.skill_id.clone()), ",\"revision\":${json_str(r.id)}")?
+    let ref_extra: str = reference_details(mut c, p, instructions)?
+    let comp: str = ""
+    // Bundle composition is resolved from current library nodes.
+    let meta_opt: Option<std.json.Value> = parse_value(meta_patched)
+    if meta_opt is .Some(mv) && mv.get_view("kind") is .Some(kv) && kv.as_str() is .Some("bundle") {
+        comp = bundle_composition(mut c, p.clone(), r.skill_id.clone(), mv)?
+    }
+    let body: str = "{\"id\":${json_str(r.skill_id)},\"referenceId\":${json_str(ref_id_cur)}${ref_extra},\"revision\":${json_str(r.id)},\"checksum\":${json_str(r.checksum)},\"source\":${r.source_json},\"metadata\":${meta_patched},\"instructions\":${json_str(instructions)},\"files\":${files_list_json(files)}${comp},\"portability\":${json_str(PORTABILITY_NOTE)}}"
+    body
+}
+
+fn bundle_composition(mut c: pg.Conn, p: Principal, root_id: str, meta: view std.json.Value) -> str needs { std.sys.Net, std.sys.Poll } fails { ApiErr } {
+    let members: Vec<str> = []
+    if meta.get_view("members") is .Some(mv) && mv.is_array() {
+        for i in 0..mv.len() {
+            if mv.at_view(i) is .Some(x) && x.as_str() is .Some(s) { members.push(s.clone()) }
+        }
+    }
+    let nodes: Vec<BundleNode> = load_nodes(mut c)?
+    let graph: Vec<BundleNode> = []
+    for n in nodes {
+        if n.id == root_id {
+            graph.push(BundleNode { id: n.id.clone(), kind: "bundle".clone(), members: members.clone(), archived: n.archived, disabled: false })
+        } else {
+            graph.push(n.clone())
+        }
+    }
+    let resolved: Vec<str> = match expand_bundles(graph, [root_id.clone()], false) {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+    let allowed_ids: Vec<str> = authorized_ids(mut c, p)?
+    let out_members: Vec<str> = []
+    for child in members {
+        let allowed: bool = p.role == "admin" || (vec_contains(resolved, child) && (p.all_skills || vec_contains(allowed_ids, child)))
+        if allowed { out_members.push(child.clone()) }
+    }
+    // Fetch compact node JSON for resolved children in order.
+    let skills_json: str = "["
+    let bundles_json: str = "["
+    let first_skill: bool = true
+    let first_bundle: bool = true
+    for child in resolved {
+        if child == root_id { continue }
+        let allowed: bool = p.all_skills || vec_contains(allowed_ids, child)
+        if !allowed { continue }
+        let qr: pg.QueryResult = db_query(mut c,
+            "SELECT row_to_json(t)::text FROM (SELECT reference_id AS \"referenceId\", icon, id, kind, archived, disabled, replacement, title, description, compatibility, harness_policy AS \"harnessPolicy\", tags, revision, updated_at::text AS \"updatedAt\" FROM skills WHERE id = $1) t",
+            [p_text(child.clone())])?
+        if qr.rows.len() == 0u64 { continue }
+        let node_json: str = rt_text(qr, 0u64, 0u64)
+        let kind_q: pg.QueryResult = db_query(mut c, "SELECT kind FROM skills WHERE id = $1", [p_text(child.clone())])?
+        let kind: str = if kind_q.rows.len() > 0u64 { rt_text(kind_q, 0u64, 0u64) } else { "".clone() }
+        if kind == "skill" {
+            if !first_skill { skills_json.push(",") }
+            first_skill = false
+            skills_json.push(node_json)
+        } else if kind == "bundle" {
+            if !first_bundle { bundles_json.push(",") }
+            first_bundle = false
+            let title: str = {
+                let tq: pg.QueryResult = db_query(mut c, "SELECT title, revision FROM skills WHERE id = $1", [p_text(child.clone())])?
+                if tq.rows.len() > 0u64 { "{\"id\":${json_str(child)},\"revision\":${json_str(rt_text(tq, 0u64, 1u64))},\"title\":${json_str(rt_text(tq, 0u64, 0u64))}}" } else { "{}" }
+            }
+            bundles_json.push(title)
+        }
+    }
+    skills_json.push("]")
+    bundles_json.push("]")
+    let members_json: str = "["
+    for i in 0..out_members.len() {
+        if i > 0u64 { members_json.push(",") }
+        members_json.push(json_str(out_members[i]))
+    }
+    members_json.push("]")
+    let note: str = "Composition resolves current members once per load and deduplicates by ID. Load only relevant skills using the returned revisions; no skill instructions are loaded automatically."
+    ",\"composition\":{\"members\":${members_json},\"skills\":${skills_json},\"bundles\":${bundles_json},\"note\":${json_str(note)}}"
+}
+
+pub fn bundle_response(mut c: pg.Conn, p: Principal, id_in: str, revision: Option<str>) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { ApiErr } {
+    let r: RevisionRow = revision_for(mut c, p, id_in, revision)?
+    let _ = record_event(mut c, p, "bundle", .Some(r.skill_id.clone()), ",\"revision\":${json_str(r.id)}")?
+    "{\"format\":\"skillbox/v1\",\"id\":${json_str(r.skill_id)},\"revision\":${json_str(r.id)},\"checksum\":${json_str(r.checksum)},\"files\":${r.files_json}}"
+}
+
+pub fn read_skill_file(mut c: pg.Conn, p: Principal, id_in: str, revision: str, path: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { ApiErr } {
+    let r: RevisionRow = revision_for(mut c, p, id_in, .Some(revision.clone()))?
+    if !safe_path(path) { fail problem(400u16, "Invalid file path") }
+    let files: Vec<SkillFile> = files_from_json(r.files_json)
+    let found: Option<SkillFile> = .None
+    for f in files { if f.path == path { found = .Some(f.clone()) } }
+    let f: SkillFile = match found { .Some(x) => x, .None => fail problem(404u16, "File not found") }
+    if f.size > 160_000u64 { fail problem(413u16, "File exceeds inline limit; fetch the bundle") }
+    let bytes: Vec<u8> = base64_decode_std(f.content)?
+    for b in bytes { if b == 0u8 { fail problem(415u16, "Binary file; fetch the bundle") } }
+    let text: str = try { std.text.from_utf8_slice(bytes.view_of())? } catch { _ => fail problem(415u16, "Binary file; fetch the bundle") }
+    let _ = record_event(mut c, p, "read_file", .Some(r.skill_id.clone()), ",\"revision\":${json_str(r.id)},\"path\":${json_str(path)}")?
+    let ref_extra: str = reference_details(mut c, p, text)?
+    "{\"id\":${json_str(r.skill_id)},\"revision\":${json_str(r.id)},\"path\":${json_str(path)},\"text\":${json_str(text)}${ref_extra},\"sha256\":${json_str(f.sha256)}}"
+}
+
+pub fn history_response(mut c: pg.Conn, p: Principal, id_in: str) -> str needs { std.sys.Net, std.sys.Poll } fails { ApiErr } {
+    let r: RevisionRow = revision_for(mut c, p, id_in, .None)?
+    let q: pg.QueryResult = db_query(mut c,
+        "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (SELECT id AS revision, message, author, created_at::text AS \"createdAt\", checksum, source FROM revisions WHERE skill_id = $1 ORDER BY created_at DESC) t",
+        [p_text(r.skill_id.clone())])?
+    if q.rows.len() == 0u64 { return "[]" }
+    rt_text(q, 0u64, 0u64)
+}
+
+pub fn resolve_skill_reference(mut c: pg.Conn, p: Principal, uuid_in: str) -> str needs { std.sys.Net, std.sys.Poll } fails { ApiErr } {
+    if !is_uuid(uuid_in) { fail problem(400u16, "Invalid skill reference ID") }
+    let uuid: str = lower_ascii(uuid_in)
+    let id: str = resolve_reference_id(mut c, uuid.clone())?
+    if !can_read(mut c, p, id.clone())? { fail problem(404u16, "Referenced skill is unavailable") }
+    let q: pg.QueryResult = db_query(mut c,
+        "SELECT reference_id, id, title, revision, disabled, archived, COALESCE(icon::text, 'null') FROM skills WHERE id = $1",
+        [p_text(id)])?
+    if q.rows.len() == 0u64 { fail problem(404u16, "Referenced skill is unavailable") }
+    "{\"referenceId\":${json_str(rt_text(q, 0u64, 0u64))},\"id\":${json_str(rt_text(q, 0u64, 1u64))},\"title\":${json_str(rt_text(q, 0u64, 2u64))},\"revision\":${json_str(rt_text(q, 0u64, 3u64))},\"disabled\":${json_bool(rt_bool(q, 0u64, 4u64))},\"archived\":${json_bool(rt_bool(q, 0u64, 5u64))},\"icon\":${rt_text(q, 0u64, 6u64)}}"
+}
+
+
+
+
+
+
+
+
+
+

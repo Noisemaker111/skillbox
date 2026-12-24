@@ -1,0 +1,670 @@
+namespace skillbox_server
+
+pub struct SkillFile {
+    pub path: str,
+    pub content: str,
+    pub sha256: str,
+    pub size: u64,
+    pub executable: bool,
+}
+
+pub struct SkillMeta {
+    pub executor_integrations: Vec<str>,
+    pub kind: str,
+    pub members: Vec<str>,
+    pub archived: bool,
+    pub disabled: bool,
+    pub replacement: Option<str>,
+    pub title: str,
+    pub description: str,
+    pub tags: Vec<str>,
+    pub frontmatter_json: str,
+    pub requirements_json: str,
+    pub icon_json: str,
+    pub compatibility: str,
+    pub harness_policy_json: str,
+}
+
+pub fn make_file(path: str, text: str, executable: bool) -> SkillFile {
+    let bytes: [u8] = text
+    let b64: str = dpad(base64_encode_std(bytes))
+    let hash: str = sha256_hex(bytes)
+    SkillFile { path: path.clone(), content: b64, sha256: hash, size: bytes.len(), executable }
+}
+
+/// Standard base64 with padding (std.enc.base64_str may be no-pad for some alphabets; Standard includes padding).
+fn dpad(s: str) -> str {
+    s.clone()
+}
+
+pub fn file_text(f: SkillFile) -> Option<str> {
+    let bytes: Vec<u8> = try { base64_decode_std(f.content)? } catch { _ => return .None }
+    let txt: str = try { std.text.from_utf8_slice(bytes.view_of())? } catch { _ => return .None }
+    .Some(txt)
+}
+
+pub fn parse_files_value(v: view std.json.Value) -> Vec<SkillFile> fails { ApiErr } {
+    if !v.is_array() { fail problem(400u16, "Invalid request") }
+    let n: u64 = v.len()
+    if n == 0u64 || n > 400u64 { fail problem(400u16, "Expected 1–400 files") }
+    let files: Vec<SkillFile> = []
+    for i in 0..n {
+        let item: view std.json.Value = match v.at_view(i) {
+            .Some(it) => it,
+            .None => fail problem(400u16, "Invalid request"),
+        }
+        if !item.is_object() { fail problem(400u16, "Invalid request") }
+        let path: str = match item.get_view("path") {
+            .Some(x) => match x.as_str() { .Some(s) => s.clone(), .None => fail problem(400u16, "Invalid request") },
+            .None => fail problem(400u16, "Invalid request"),
+        }
+        let content: str = match item.get_view("content") {
+            .Some(x) => match x.as_str() { .Some(s) => s.clone(), .None => fail problem(400u16, "Invalid request") },
+            .None => fail problem(400u16, "Invalid request"),
+        }
+        let sha: str = match item.get_view("sha256") {
+            .Some(x) => match x.as_str() { .Some(s) => s.clone(), .None => fail problem(400u16, "Invalid request") },
+            .None => fail problem(400u16, "Invalid request"),
+        }
+        let size: u64 = match item.get_view("size") {
+            .Some(x) => match x.as_u64() { .Some(n) => n, .None => fail problem(400u16, "Invalid request") },
+            .None => fail problem(400u16, "Invalid request"),
+        }
+        let executable: bool = match item.get_view("executable") {
+            .Some(x) => match x.as_bool() { .Some(b) => b, .None => fail problem(400u16, "Invalid request") },
+            .None => fail problem(400u16, "Invalid request"),
+        }
+        if content.len() > 3_000_000u64 { fail problem(400u16, "Invalid request") }
+        if sha.len() != 64u64 { fail problem(400u16, "Invalid request") }
+        files.push(SkillFile { path, content, sha256: sha, size, executable })
+    }
+    files
+}
+
+fn normalize_lower(s: str) -> str {
+    lower_ascii(s)
+}
+
+fn base64_chars_ok(s: str) -> bool {
+    let bytes: [u8] = s
+    let n: u64 = bytes.len()
+    if n % 4u64 != 0u64 { return false }
+    let pad: u64 = if n >= 1u64 && bytes[n - 1u64] == '=' { 1u64 } else { 0u64 } + if n >= 2u64 && bytes[n - 2u64] == '=' { 1u64 } else { 0u64 }
+    for i in 0..n {
+        let b: u8 = bytes[i]
+        if b == '=' {
+            if i < n - pad { return false }
+        } else {
+            let ok: bool = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '+' || b == '/'
+            if !ok { return false }
+        }
+    }
+    true
+}
+
+pub fn validate_files(files: Vec<SkillFile>) fails { ApiErr } {
+    if files.len() == 0u64 || files.len() > 400u64 { fail problem(400u16, "Expected 1–400 files") }
+    let total: u64 = 0u64
+    let seen: Vec<str> = []
+    for f in files {
+        if !safe_path(f.path) { fail problem(400u16, "Invalid file path") }
+        let key: str = normalize_lower(f.path)
+        for existing in seen {
+            if existing == key { fail problem(400u16, "Duplicate file path") }
+        }
+        seen.push(key)
+        if f.content.len() > 3_000_000u64 || !base64_chars_ok(f.content) { fail problem(400u16, "Invalid file encoding") }
+        let bytes: Vec<u8> = base64_decode_std(f.content)?
+        let reencoded: str = base64_encode_std(bytes.view_of())
+        if reencoded != f.content { fail problem(400u16, "Invalid file encoding") }
+        if bytes.len() != f.size { fail problem(400u16, "File checksum mismatch") }
+        if sha256_hex(bytes.view_of()) != f.sha256 { fail problem(400u16, "File checksum mismatch") }
+        if bytes.len() > 2_000_000u64 { fail problem(400u16, "Files are limited to 2 MB") }
+        total += bytes.len()
+    }
+    if total > 8_000_000u64 { fail problem(400u16, "Skill is limited to 8 MB") }
+    for a in seen {
+        let prefix: str = "${a}/"
+        for b in seen {
+            if b.starts_with(prefix) { fail problem(400u16, "File path conflicts with directory") }
+        }
+    }
+    let has_entry: bool = false
+    for f in files {
+        if f.path == "SKILL.md" { has_entry = true }
+    }
+    if !has_entry { fail problem(400u16, "SKILL.md is required") }
+}
+
+pub fn package_metrics(files: Vec<SkillFile>) -> (u64, u64, u64, u64) {
+    let characters: u64 = 0u64
+    let package_bytes: u64 = 0u64
+    let file_count: u64 = 0u64
+    let entry_characters: u64 = 0u64
+    for f in files {
+        if f.path == "assets/skillbox-icon.png" || f.path == "assets/skillbox-icon.webp" || f.path == "assets/skillbox-icon.jpeg" { continue }
+        file_count += 1u64
+        package_bytes += f.size
+        if file_text(f) is .Some(text) {
+            let bytes: [u8] = text
+            let has_nul: bool = false
+            for b in bytes { if b == 0u8 { has_nul = true } }
+            if has_nul { continue }
+            let n: u64 = count_chars(text)
+            characters += n
+            if f.path == "SKILL.md" { entry_characters = n }
+        }
+    }
+    (characters, package_bytes, file_count, entry_characters)
+}
+
+fn count_chars(s: str) -> u64 {
+    let n: u64 = 0u64
+    for c in s.chars() { let _ = c; n += 1u64 }
+    n
+}
+
+fn legacy_frontmatter_fix(header: str) -> str {
+    let out: str = ""
+    for raw in header.split("\n") {
+        let line: str = if raw.ends_with("\r") { raw[0..raw.len() - 1u64].clone() } else { raw.clone() }
+        let is_desc: bool = line.starts_with("description:") || line.starts_with("shortDescription:")
+        if is_desc {
+            if find_opt(line, ":") is .Some(colon) {
+                let value: str = line[colon + 1u64..line.len()].trim()
+                if value.len() > 0u64 {
+                    let b0: u8 = value.byte(0u64)
+                    let quoted: bool = b0 == '"' || b0 == '\'' || b0 == '|' || b0 == '>' || b0 == '[' || b0 == '{'
+                    if !quoted && value.contains(":") {
+                        let key: str = line[0..colon].clone()
+                        out.push(key)
+                        out.push(": ")
+                        out.push(json_str(value))
+                        out.push("\n")
+                        continue
+                    }
+                }
+            }
+        }
+        out.push(line)
+        out.push("\n")
+    }
+    out
+}
+
+pub fn parse_frontmatter_json(text: str) -> std.json.Value fails { ApiErr } {
+    let parts = match split_frontmatter(text) {
+        .Some(p) => p,
+        .None => return std.json.Value.parse("{}") ?? fail ApiErr.Internal,
+    }
+    let header: str = parts.0
+    let json_text: Option<str> = .None
+    if yaml_to_json(header) is .Some(j) {
+        json_text = .Some(j)
+    } else {
+        let fixed: str = legacy_frontmatter_fix(header)
+        if yaml_to_json(fixed) is .Some(j) { json_text = .Some(j) }
+    }
+    let raw: str = match json_text {
+        .Some(j) => j,
+        .None => fail problem(400u16, "Invalid Markdown frontmatter"),
+    }
+    try {
+        std.json.Value.parse(raw)?
+    } catch {
+        _ => fail problem(400u16, "Invalid Markdown frontmatter"),
+    }
+}
+
+fn fm_str(v: view std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(x) {
+        if x.as_str() is .Some(s) { return .Some(s.clone()) }
+    }
+    .None
+}
+
+fn fm_has(v: view std.json.Value, key: str) -> bool {
+    v.get_view(key) is .Some(_)
+}
+
+fn fm_is_null(v: view std.json.Value, key: str) -> bool {
+    if v.get_view(key) is .Some(x) { return x.is_null() }
+    true
+}
+
+fn unify(s: str) -> str {
+    let lower: str = lower_ascii(s.trim())
+    let bytes: [u8] = lower
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let in_ws: bool = false
+    for b in bytes {
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            in_ws = true
+        } else {
+            if in_ws { out.push_byte('-'); in_ws = false }
+            if b == '_' { out.push_byte('-') } else { out.push_byte(b) }
+        }
+    }
+    try { out.to_str()? } catch { _ => "" }
+}
+fn family_id_for(normalized: str) -> Option<str> {
+    let key: str = unify(normalized)
+    if key == "claude-code" || key == "claude" || key == "claude-desktop" || key == "anthropic" || key == "claude code" { return .Some("claude-code") }
+    if key == "cursor" { return .Some("cursor") }
+    if key == "codex" || key == "openai" || key == "chatgpt" { return .Some("codex") }
+    if key == "vscode" || key == "copilot" || key == "github-copilot" || key == "github copilot" { return .Some("vscode") }
+    if key == "gemini" || key == "gemini-cli" { return .Some("gemini") }
+    if key == "windsurf" { return .Some("windsurf") }
+    .None
+}
+
+fn family_tokens(fid: str) -> Vec<str> {
+    let out: Vec<str> = []
+    out.push(fid.clone())
+    if fid == "claude-code" {
+        out.push("claude".clone()); out.push("claude-desktop".clone()); out.push("anthropic".clone()); out.push("claude code".clone())
+    } else if fid == "codex" {
+        out.push("openai".clone()); out.push("chatgpt".clone())
+    } else if fid == "vscode" {
+        out.push("copilot".clone()); out.push("github copilot".clone())
+    } else if fid == "gemini" {
+        out.push("gemini-cli".clone())
+    }
+    out
+}
+
+pub fn normalize_harness(raw: Option<str>) -> Option<str> {
+    if raw is .Some(r) {
+        let trimmed: str = lower_ascii(r.trim())
+        if trimmed.len() == 0u64 { return .None }
+        let parts: Vec<str> = trimmed.split("/")
+        if parts.len() > 0u64 {
+            let base: str = parts[0u64].trim()
+            if base.len() > 0u64 { return .Some(base) }
+        }
+    }
+    .None
+}
+
+pub fn matching_product_tokens(raw: str) -> Option<Vec<str>> {
+    if family_id_for(raw) is .Some(fid) {
+        let toks: Vec<str> = family_tokens(fid)
+        let out: Vec<str> = []
+        for t in toks {
+            let u: str = unify(t)
+            let dup: bool = false
+            for e in out { if e == u { dup = true } }
+            if !dup { out.push(u) }
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+fn compatibility_string(fm: view std.json.Value) -> str fails { ApiErr } {
+    if !fm_has(fm, "compatibility") { return "" }
+    let val: view std.json.Value = fm.get_view("compatibility") ?? fail problem(400u16, "Compatibility must be a string")
+    if val.is_null() { return "" }
+    if val.as_str() is .Some(s) {
+        let t: str = s.trim()
+        if t.len() > 500u64 { fail problem(400u16, "Compatibility must be at most 500 characters") }
+        return t.clone()
+    }
+    fail problem(400u16, "Compatibility must be a string")
+}
+
+fn valid_harness_id(s: str) -> bool {
+    if s.len() == 0u64 || s.len() > 40u64 { return false }
+    let b0: u8 = s.byte(0u64)
+    if !((b0 >= 'a' && b0 <= 'z') || (b0 >= '0' && b0 <= '9')) { return false }
+    let sbytes: [u8] = s
+    for b in sbytes {
+        let ok: bool = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+fn structured_harnesses(fm: view std.json.Value) -> Option<Vec<str>> fails { ApiErr } {
+    let md: view std.json.Value = match fm.get_view("metadata") {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    if md.is_null() || !md.is_object() { return .None }
+    let sb: view std.json.Value = match md.get_view("skillbox") {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    if sb.is_null() || !sb.is_object() { return .None }
+    let hs: view std.json.Value = match sb.get_view("harnesses") {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    if !hs.is_array() { fail problem(400u16, "metadata.skillbox.harnesses must be an array of strings") }
+    let n: u64 = hs.len()
+    if n == 0u64 { return .None }
+    if n > 20u64 { fail problem(400u16, "metadata.skillbox.harnesses is limited to 20 entries") }
+    let out: Vec<str> = []
+    for i in 0..n {
+        if hs.at_view(i) is .Some(item) {
+            if item.as_str() is .Some(s) && valid_harness_id(s) {
+                let dup: bool = false
+                for e in out { if e == s { dup = true } }
+                if !dup { out.push(s.clone()) }
+            } else {
+                fail problem(400u16, "metadata.skillbox.harnesses entries must match ^[a-z0-9][a-z0-9.-]{0,39}$")
+            }
+        }
+    }
+    .Some(out)
+}
+
+fn is_negated(text: str) -> bool {
+    for word in text.split(" ") {
+        let w: str = word.trim()
+        if w == "not" || w == "no" || w == "never" || w == "without" || w == "except" || w == "excluding" || w == "incompatible" || w == "unsupported" || w == "isn't" || w == "aren't" || w == "doesn't" || w == "don't" || w == "won't" || w == "cannot" || w == "can't" {
+            return true
+        }
+    }
+    false
+}
+
+fn is_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+fn token_matches_at(hay: str, pos: u64, token: str) -> u64 {
+    // Returns consumed length if `token` (space/hyphen separated parts) matches at pos, else 0.
+    let parts: Vec<str> = token.split(" ")
+    let p: u64 = pos
+    for pi in 0..parts.len() {
+        let part: str = parts[pi]
+        if pi == 0u64 {
+            if p + part.len() > hay.len() { return 0u64 }
+            if hay[p..p + part.len()] != part { return 0u64 }
+            p += part.len()
+        } else {
+            let sep: u64 = 0u64
+            while p + sep < hay.len() {
+                let b: u8 = hay.byte(p + sep)
+                if b == ' ' || b == '-' { sep += 1u64 } else { break }
+            }
+            if sep == 0u64 { return 0u64 }
+            if p + sep + part.len() > hay.len() { return 0u64 }
+            if hay[p + sep..p + sep + part.len()] != part { return 0u64 }
+            p += sep + part.len()
+        }
+    }
+    p - pos
+}
+
+fn contains_token(hay: str, token: str) -> bool {
+    let n: u64 = hay.len()
+    let tlen: u64 = token.len()
+    if tlen == 0u64 || n < tlen { return false }
+    let i: u64 = 0u64
+    while i + tlen <= n {
+        if hay[i..i + tlen] == token {
+            let before_ok: bool = i == 0u64 || !is_alnum(hay.byte(i - 1u64))
+            let after_i: u64 = i + tlen
+            let after_ok: bool = after_i >= n || !is_alnum(hay.byte(after_i))
+            if before_ok && after_ok {
+                // Dependency noun after token: whitespace/hyphen then api|key|keys|token|tokens|account|accounts|subscription|model|models|sdk
+                let rest: str = hay[after_i..n].clone()
+                let trimmed: str = rest.trim_start()
+                if trimmed.len() > 0u64 {
+                    if trimmed.starts_with("api") && (trimmed.len() == 3u64 || !is_alnum(trimmed.byte(3u64))) { return false }
+                    if trimmed.starts_with("key") && (trimmed.len() == 3u64 || !is_alnum(trimmed.byte(3u64)) || trimmed.byte(3u64) == 's') { return false }
+                    if trimmed.starts_with("token") { return false }
+                    if trimmed.starts_with("account") { return false }
+                    if trimmed.starts_with("subscription") { return false }
+                    if trimmed.starts_with("model") { return false }
+                    if trimmed.starts_with("sdk") { return false }
+                }
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+fn products_from_compatibility(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if text.trim().len() == 0u64 { return out }
+    let hay: str = lower_ascii(text).replace("\u{2019}", "'")
+    if is_negated(hay) { return out }
+    if contains_token(hay, "claude code") || contains_token(hay, "claude-code") || contains_token(hay, "claude") { out.push("claude-code") }
+    if contains_token(hay, "cursor") { out.push("cursor") }
+    if contains_token(hay, "codex") || contains_token(hay, "openai") { out.push("codex") }
+    if contains_token(hay, "vscode") || contains_token(hay, "github copilot") || contains_token(hay, "copilot") { out.push("vscode") }
+    if contains_token(hay, "gemini") || contains_token(hay, "gemini-cli") { out.push("gemini") }
+    if contains_token(hay, "windsurf") { out.push("windsurf") }
+    out
+}
+
+fn declared_harnesses(fm: view std.json.Value) -> str fails { ApiErr } {
+    let sh: Option<Vec<str>> = structured_harnesses(fm)?
+    if sh is .Some(list) {
+        if list.len() > 0u64 {
+            let out: str = "{\"mode\":\"products\",\"products\":["
+            for i in 0..list.len() {
+                if i > 0u64 { out.push(",") }
+                out.push(json_str(list[i]))
+            }
+            out.push("]}")
+            return out
+        }
+    }
+    let compat: str = compatibility_string(fm)?
+    let products: Vec<str> = products_from_compatibility(compat)
+    if products.len() > 0u64 {
+        let out: str = "{\"mode\":\"products\",\"products\":["
+        for i in 0..products.len() {
+            if i > 0u64 { out.push(",") }
+            out.push(json_str(products[i]))
+        }
+        out.push("]}")
+        return out
+    }
+    "{\"mode\":\"any\",\"products\":[]}"
+}
+
+fn icon_pack_has(name: str) -> bool {
+    let names: Vec<str> = ["book-open", "code", "terminal", "globe", "search", "mail", "calendar", "heart", "activity", "brain", "bot", "shield", "lock", "star", "zap", "sparkles", "wrench", "settings", "folder", "file", "database", "cloud", "rocket", "lightbulb", "bug", "check", "clock", "compass", "cpu", "flame", "gift", "home", "image", "key", "link", "list", "map", "message", "music", "package", "pen", "play", "plus", "refresh", "send", "server", "share", "tag", "target", "trash", "trophy", "upload", "user", "users", "video", "wand", "layers", "layout", "git-branch", "github", "book", "box", "briefcase", "camera", "chart", "circle", "clipboard", "download", "edit", "eye", "filter", "flag", "grid", "help", "info", "leaf", "menu", "mic", "minus", "monitor", "moon", "more", "paperclip", "pause", "phone", "pin", "printer", "radio", "save", "scissors", "sun", "thumbs-up", "timer", "tool", "trending-up", "type", "umbrella", "unlock", "volume", "wifi", "x", "zoom"]
+    for n in names { if n == name { return true } }
+    false
+}
+
+fn parse_icon_value(v: view std.json.Value) -> Option<str> fails { ApiErr } {
+    if v.is_null() { return .None }
+    if !v.is_object() { return .None }
+    let kind: str = fm_str(v, "kind") ?? ""
+    if kind == "icon" {
+        let name: str = fm_str(v, "name") ?? ""
+        let bg: str = fm_str(v, "background") ?? ""
+        if icon_pack_has(name) && bg.len() == 7u64 && bg.byte(0u64) == '#' {
+            return .Some("{\"kind\":\"icon\",\"name\":${json_str(name)},\"background\":${json_str(bg)}}")
+        }
+        fail problem(400u16, "Choose an icon, emoji, or PNG/JPEG/WebP image under 24 KB")
+    }
+    if kind == "emoji" {
+        let value: str = fm_str(v, "value") ?? ""
+        if value.len() > 0u64 && value.len() <= 32u64 {
+            return .Some("{\"kind\":\"emoji\",\"value\":${json_str(value)}}")
+        }
+        fail problem(400u16, "Choose an icon, emoji, or PNG/JPEG/WebP image under 24 KB")
+    }
+    if kind == "image" {
+        let src: str = fm_str(v, "src") ?? ""
+        if src.len() <= 32000u64 && (src.starts_with("data:image/png;base64,") || src.starts_with("data:image/webp;base64,") || src.starts_with("data:image/jpeg;base64,")) {
+            return .Some("{\"kind\":\"image\",\"src\":${json_str(src)}}")
+        }
+        fail problem(400u16, "Choose an icon, emoji, or PNG/JPEG/WebP image under 24 KB")
+    }
+    fail problem(400u16, "Choose an icon, emoji, or PNG/JPEG/WebP image under 24 KB")
+}
+
+fn resolve_icon(fm: view std.json.Value, files: Vec<SkillFile>) -> Option<str> fails { ApiErr } {
+    let v: view std.json.Value = match fm.get_view("icon") {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    if v.is_null() || !v.is_object() { return .None }
+    let kind: str = fm_str(v, "kind") ?? ""
+    if kind == "image" {
+        let src: str = fm_str(v, "src") ?? ""
+        if src == "assets/skillbox-icon.png" || src == "assets/skillbox-icon.webp" || src == "assets/skillbox-icon.jpeg" {
+            let found: Option<SkillFile> = .None
+            for f in files { if f.path == src { found = .Some(f.clone()) } }
+            if found is .Some(file) {
+                let ext: str = src[src.len() - 4u64..src.len()]
+                let data_uri: str = "data:image/${ext};base64,${file.content}"
+                let wrapped: str = "{\"kind\":\"image\",\"src\":${json_str(data_uri)}}"
+                let parsed: std.json.Value = try { std.json.Value.parse(wrapped)? } catch { _ => fail problem(400u16, "Choose an icon, emoji, or PNG/JPEG/WebP image under 24 KB") }
+                return parse_icon_value(parsed)?
+            }
+            fail problem(400u16, "Icon image file is missing")
+        }
+    }
+    parse_icon_value(v)?
+}
+
+pub fn metadata(id: str, files: Vec<SkillFile>) -> SkillMeta fails { ApiErr } {
+    let skill_md: Option<SkillFile> = .None
+    for f in files { if f.path == "SKILL.md" { skill_md = .Some(f.clone()) } }
+    let main: SkillFile = match skill_md {
+        .Some(f) => f,
+        .None => fail problem(400u16, "SKILL.md is required"),
+    }
+    let text: str = match file_text(main) {
+        .Some(t) => t,
+        .None => fail problem(400u16, "Invalid Markdown frontmatter"),
+    }
+    let data: std.json.Value = parse_frontmatter_json(text)?
+    if fm_has(data, "name") && !fm_is_null(data, "name") {
+        if fm_str(data, "name") is .Some(n) && n != id {
+            fail problem(400u16, "Frontmatter name must match the skill ID")
+        }
+    }
+    let title: str = if fm_str(data, "displayName") is .Some(t) { t } else if fm_str(data, "title") is .Some(t) { t } else { id.clone() }
+    let description: str = match fm_str(data, "description") { .Some(d) => d.clone(), .None => "" }
+    if description.trim().len() == 0u64 || description.len() > 3000u64 {
+        fail problem(400u16, "A description of 1–3000 characters is required")
+    }
+    let tags: Vec<str> = []
+    if fm_str(data, "group") is .Some(g) {
+        if g.len() < 80u64 { let dup: bool = false; for t in tags { if t == g { dup = true } }; if !dup { tags.push(g) } }
+    }
+    if fm_str(data, "category") is .Some(c) {
+        if c.len() < 80u64 { let dup: bool = false; for t in tags { if t == c { dup = true } }; if !dup { tags.push(c) } }
+    }
+    if data.get_view("tags") is .Some(tv) && tv.is_array() {
+        let n: u64 = tv.len()
+        for i in 0..n {
+            if tv.at_view(i) is .Some(item) && item.as_str() is .Some(s) {
+                if s.len() < 80u64 {
+                    let dup: bool = false
+                    for t in tags { if t == s { dup = true } }
+                    if !dup { tags.push(s.clone()) }
+                }
+            }
+        }
+    }
+    let kind: str = match fm_str(data, "kind") { .Some(k) => k.clone(), .None => "skill".clone() }
+    if kind != "skill" && kind != "bundle" { fail problem(400u16, "Kind must be skill or bundle") }
+    let members: Vec<str> = []
+    if data.get_view("members") is .Some(mv) && !mv.is_null() {
+        if !mv.is_array() || mv.len() > 200u64 { fail problem(400u16, "Members must be an array of up to 200 skill or bundle IDs") }
+        let n: u64 = mv.len()
+        for i in 0..n {
+            let item: view std.json.Value = mv.at_view(i) ?? fail problem(400u16, "Members must be an array of up to 200 skill or bundle IDs")
+            let m: str = match item.as_str() { .Some(s) => s.clone(), .None => fail problem(400u16, "Members must be an array of up to 200 skill or bundle IDs") }
+            if !is_valid_id(m) { fail problem(400u16, "Invalid skill ID") }
+            let dup: bool = false
+            for e in members { if e == m { dup = true } }
+            if !dup { members.push(m) }
+        }
+    }
+    if kind == "skill" && members.len() > 0u64 { fail problem(400u16, "Only bundles can have members") }
+    let archived: bool = if fm_has(data, "archived") && !fm_is_null(data, "archived") {
+        match value_bool(data, "archived") { .Some(b) => b, .None => fail problem(400u16, "Archived must be a boolean") }
+    } else { false }
+    let disabled: bool = if fm_has(data, "disabled") && !fm_is_null(data, "disabled") {
+        match value_bool(data, "disabled") { .Some(b) => b, .None => fail problem(400u16, "Disabled must be a boolean") }
+    } else { false }
+    let replacement: Option<str> = if fm_has(data, "replacement") && !fm_is_null(data, "replacement") {
+        match fm_str(data, "replacement") {
+            .Some(r) => {
+                if !is_valid_id(r) { fail problem(400u16, "Invalid skill ID") }
+                if r == id { fail problem(400u16, "A skill cannot replace itself") }
+                .Some(r.clone())
+            }
+            .None => fail problem(400u16, "Invalid skill ID"),
+        }
+    } else { .None }
+    let executor_integrations: Vec<str> = []
+    if data.get_view("executorIntegrations") is .Some(iv) && !iv.is_null() {
+        if !iv.is_array() || iv.len() > 30u64 { fail problem(400u16, "Invalid Executor integrations") }
+        let n: u64 = iv.len()
+        for i in 0..n {
+            let item: view std.json.Value = iv.at_view(i) ?? fail problem(400u16, "Invalid Executor integrations")
+            let s: str = match item.as_str() { .Some(s) => s.clone(), .None => fail problem(400u16, "Invalid Executor integrations") }
+            let ok: bool = s.len() >= 1u64 && s.len() <= 100u64 && all_integration_chars(s)
+            if !ok { fail problem(400u16, "Invalid Executor integrations") }
+            let dup: bool = false
+            for e in executor_integrations { if e == s { dup = true } }
+            if !dup { executor_integrations.push(s) }
+        }
+    }
+    let compat: str = compatibility_string(data)?
+    let policy: str = declared_harnesses(data)?
+    let icon: Option<str> = resolve_icon(data, files)?
+    let req_json: str = "{}"
+    if data.get_view("requirements") is .Some(rv) && rv.is_object() && !rv.is_null() {
+        let req_val: std.json.Value = rv.to_owned()
+        req_json = std.json.encode(req_val)
+    }
+    let fm_json: str = std.json.encode(data)
+    SkillMeta {
+        executor_integrations,
+        kind,
+        members,
+        archived,
+        disabled,
+        replacement,
+        title,
+        description,
+        tags,
+        frontmatter_json: fm_json,
+        requirements_json: req_json,
+        icon_json: icon ?? "null",
+        compatibility: compat,
+        harness_policy_json: policy,
+    }
+}
+
+fn all_integration_chars(s: str) -> bool {
+    let sbytes: [u8] = s
+    for b in sbytes {
+        let ok: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

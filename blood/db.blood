@@ -1,0 +1,90 @@
+namespace skillbox_server
+
+pub fn db_open(url: str) -> pg.Conn needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { ApiErr } {
+    let cfg: pg.Config = try {
+        pg.Config.from_url(url)?
+    } catch {
+        _ => fail ApiErr.Internal,
+    }
+    try {
+        pg.connect(cfg)?
+    } catch {
+        _ => fail ApiErr.Internal,
+    }
+}
+
+pub fn db_close(move c: pg.Conn) needs { std.sys.Net, std.sys.Poll } {
+    pg.Conn.close(move c)
+}
+
+pub fn db_exec(mut c: pg.Conn, sql: str, params: [pg.Param]) -> i64 needs { std.sys.Net, std.sys.Poll } fails { ApiErr } {
+    try {
+        c.exec(sql, params, 0u64, pg.PrepareMode.Auto)?
+    } catch {
+        _ => fail ApiErr.Internal
+    }
+}
+
+pub fn db_query(mut c: pg.Conn, sql: str, params: [pg.Param]) -> pg.QueryResult needs { std.sys.Net, std.sys.Poll } fails { ApiErr } {
+    try {
+        c.query(sql, params, 0u64, pg.PrepareMode.Auto)?
+    } catch {
+        _ => fail ApiErr.Internal
+    }
+}
+
+pub fn rt_text(r: pg.QueryResult, row: u64, col: u64) -> str {
+    if row >= r.rows.len() { return "" }
+    if col >= r.rows[row].len() { return "" }
+    if r.rows[row][col] is .Some(b) {
+        let s: str = try { std.bytes.to_str(b)? } catch { _ => "" }
+        return s
+    }
+    ""
+}
+
+pub fn rt_opt_text(r: pg.QueryResult, row: u64, col: u64) -> Option<str> {
+    if row >= r.rows.len() { return .None }
+    if col >= r.rows[row].len() { return .None }
+    if r.rows[row][col] is .Some(b) {
+        let s: str = try { std.bytes.to_str(b)? } catch { _ => "" }
+        return .Some(move s)
+    }
+    .None
+}
+
+pub fn rt_bool(r: pg.QueryResult, row: u64, col: u64) -> bool {
+    rt_text(r, row, col) == "t"
+}
+
+pub fn rt_i64(r: pg.QueryResult, row: u64, col: u64) -> i64 {
+    let s: str = rt_text(r, row, col)
+    let v: i64 = try { std.num.parse_i64(s)? } catch { _ => 0i64 }
+    v
+}
+
+pub fn rt_u64(r: pg.QueryResult, row: u64, col: u64) -> u64 {
+    let s: str = rt_text(r, row, col)
+    let v: u64 = try { std.num.parse_u64(s)? } catch { _ => 0u64 }
+    v
+}
+
+pub fn p_text(s: str) -> pg.Param {
+    pg.Param.text(s)
+}
+
+pub fn p_null() -> pg.Param {
+    pg.Param.null()
+}
+
+
+
+
+
+
+
+
+
+
+
+

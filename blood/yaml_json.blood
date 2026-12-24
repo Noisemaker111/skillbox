@@ -1,0 +1,220 @@
+namespace skillbox_server
+
+/// Converts a parsed YAML node to JSON text. Flow and block styles are both accepted; plain
+/// scalars use YAML 1.2 core-schema resolution for null/bool/number, all others stay strings.
+fn yaml_scalar_json(doc: yaml.Doc, id: yaml.NodeId) -> str {
+    let raw: str = doc.as_str(id) ?? ""
+    if doc.scalar_style(id) != yaml.ScalarStyle.Plain {
+        return json_str(raw)
+    }
+    if raw.len() == 0u64 || raw == "null" || raw == "Null" || raw == "NULL" || raw == "~" {
+        return "null"
+    }
+    if raw == "true" || raw == "True" || raw == "TRUE" {
+        return "true"
+    }
+    if raw == "false" || raw == "False" || raw == "FALSE" {
+        return "false"
+    }
+    let is_num: bool = is_yaml_number(raw)
+    if is_num { raw.clone() } else { json_str(raw) }
+}
+
+fn is_yaml_number(raw: str) -> bool {
+    let n: u64 = raw.len()
+    if n == 0u64 { return false }
+    let bytes: [u8] = raw
+    let i: u64 = 0u64
+    if bytes[0u64] == '-' || bytes[0u64] == '+' { i = 1u64 }
+    if i >= n { return false }
+    let digits: bool = false
+    let dot: bool = false
+    let exp: bool = false
+    while i < n {
+        let b: u8 = bytes[i]
+        if b >= '0' && b <= '9' {
+            digits = true
+        } else if b == '.' && !dot && !exp {
+            dot = true
+        } else if (b == 'e' || b == 'E') && digits && !exp {
+            exp = true
+            if i + 1u64 < n {
+                let nb: u8 = bytes[i + 1u64]
+                if nb == '+' || nb == '-' { i += 1u64 }
+            }
+        } else {
+            return false
+        }
+        i += 1u64
+    }
+    digits
+}
+
+fn yaml_node_json(doc: yaml.Doc, id: yaml.NodeId) -> str {
+    let kind: yaml.NodeKind = doc.kind(id)
+    if kind == yaml.NodeKind.Scalar {
+        return yaml_scalar_json(doc, id)
+    }
+    if kind == yaml.NodeKind.Alias {
+        if doc.resolve(id) is .Some(target) {
+            return yaml_node_json(doc, target)
+        }
+        return "null"
+    }
+    if kind == yaml.NodeKind.Seq {
+        let out: str = "["
+        let n: u64 = doc.child_count(id)
+        for i in 0..n {
+            if doc.at(id, i) is .Some(child) {
+                if i > 0u64 { out.push(",") }
+                out.push(yaml_node_json(doc, child))
+            }
+        }
+        out.push("]")
+        return out
+    }
+    if kind == yaml.NodeKind.Map {
+        let out: str = "{"
+        let pairs: u64 = doc.pair_count(id)
+        for i in 0..pairs {
+            if doc.at(id, i * 2u64) is .Some(knode) && doc.at(id, i * 2u64 + 1u64) is .Some(vnode) {
+                if i > 0u64 { out.push(",") }
+                let key: str = doc.as_str(knode) ?? ""
+                out.push(json_str(key))
+                out.push(":")
+                out.push(yaml_node_json(doc, vnode))
+            }
+        }
+        out.push("}")
+        return out
+    }
+    if kind == yaml.NodeKind.Doc {
+        if doc.doc_root(0u64) is .Some(root) {
+            return yaml_node_json(doc, root)
+        }
+        return "null"
+    }
+    "null"
+}
+
+pub fn yaml_to_json(header: str) -> Option<str> {
+    let doc: yaml.Doc = try { yaml.Doc.parse(header)? } catch { _ => return .None }
+    let root_opt: Option<yaml.NodeId> = doc.doc_root(0u64)
+    if root_opt is .None {
+        return .Some("{}")
+    }
+    let root: yaml.NodeId = root_opt.unwrap_or(yaml.NodeId { idx: 0u32 })
+    if doc.kind(root) != yaml.NodeKind.Map {
+        return .None
+    }
+    .Some(yaml_node_json(doc, root))
+}
+
+/// Frontmatter split: returns (header, body) for a Markdown document with a `---` YAML header.
+pub fn split_frontmatter(text: str) -> Option<(str, str)> {
+    let bytes: [u8] = text
+    let n: u64 = bytes.len()
+    if n < 7u64 { return .None }
+    if !(bytes[0u64] == '-' && bytes[1u64] == '-' && bytes[2u64] == '-') { return .None }
+    let i: u64 = 3u64
+    if i < n && bytes[i] == '\r' { i += 1u64 }
+    if i >= n || bytes[i] != '\n' { return .None }
+    i += 1u64
+    let header_start: u64 = i
+    while i < n {
+        let line_start: u64 = i
+        while i < n && bytes[i] != '\n' { i += 1u64 }
+        let line_end: u64 = i
+        if line_end > line_start && bytes[line_end - 1u64] == '\r' { line_end -= 1u64 }
+        if line_end - line_start == 3u64 && bytes[line_start] == '-' && bytes[line_start + 1u64] == '-' && bytes[line_start + 2u64] == '-' {
+            let header: str = text[header_start..line_start].clone()
+            let body_start: u64 = i
+            if body_start < n && bytes[body_start] == '\n' { body_start += 1u64 }
+            let body: str = text[body_start..n].clone()
+            return .Some((header, body))
+        }
+        if i < n { i += 1u64 }
+    }
+    .None
+}
+
+/// Replaces or appends top-level `key: value` entries in a frontmatter header. Values are JSON
+/// flow syntax, which is valid YAML 1.2. Existing multiline values for patched keys are dropped.
+pub fn frontmatter_patch(header: str, patches: [(str, str)]) -> str {
+    let lines: Vec<str> = header.split("\n")
+    let out: Vec<str> = []
+    let patched: Vec<str> = []
+    let i: u64 = 0u64
+    while i < lines.len() {
+        let raw_line: str = lines[i]
+        let line: str = raw_line.clone()
+        if line.ends_with("\r") { line = line[0..line.len() - 1u64].clone() }
+        let is_top: bool = line.len() > 0u64 && line.byte(0u64) != ' ' && line.byte(0u64) != '\t' && line.byte(0u64) != '-'
+        if is_top && find_opt(line, ":") is .Some(colon) {
+            let key: str = line[0..colon].clone()
+            let val_start: u64 = colon + 1u64
+            let found_key: Option<str> = .None
+            for p in patches {
+                if p.0 == key { found_key = .Some(p.1.clone()) }
+            }
+            if found_key is .Some(newval) {
+                out.push("${key}: ${newval}")
+                patched.push(key.clone())
+                i += 1u64
+                while i < lines.len() {
+                    let nxt: str = lines[i]
+                    if nxt.len() > 0u64 && (nxt.byte(0u64) == ' ' || nxt.byte(0u64) == '\t' || nxt.starts_with("-")) {
+                        i += 1u64
+                    } else if nxt.trim().len() == 0u64 {
+                        break
+                    } else {
+                        break
+                    }
+                }
+                continue
+            }
+        }
+        out.push(line)
+        i += 1u64
+    }
+    for p in patches {
+        let already: bool = false
+        for k in patched {
+            if k == p.0 { already = true }
+        }
+        if !already {
+            out.push("${p.0}: ${p.1}")
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+/// Builds `---\n<header>\n---\n<body>` Markdown from patched source. Keeps CRLF off (js-yaml/gray-matter emit LF).
+pub fn frontmatter_apply(source: str, patches: [(str, str)]) -> Option<str> {
+    if split_frontmatter(source) is .Some(parts) {
+        let header: str = parts.0
+        let body: str = parts.1
+        let new_header: str = frontmatter_patch(header, patches)
+        let out: str = "---\n"
+        out.push(new_header)
+        out.push("\n---\n")
+        out.push(body)
+        return .Some(out)
+    }
+    .None
+}
+
+/// Strips a YAML frontmatter block, returning the Markdown body (gray-matter `.content`).
+pub fn frontmatter_body(source: str) -> Option<str> {
+    if split_frontmatter(source) is .Some(parts) {
+        return .Some(parts.1)
+    }
+    .None
+}
+
+
+
+
+
+
+

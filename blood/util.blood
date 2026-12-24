@@ -1,0 +1,137 @@
+namespace skillbox_server
+
+pub enum ApiErr {
+    Problem { status: u16, message: str },
+    Internal,
+}
+
+pub fn problem(status: u16, message: str) -> ApiErr {
+    ApiErr.Problem { status, message: message.clone() }
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    std.enc.hex_str(std.crypto.sha256(data))
+}
+
+pub fn sha256_str(s: str) -> str {
+    let bytes: [u8] = s
+    sha256_hex(bytes)
+}
+
+pub fn base64_encode_std(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, std.enc.Base64.Standard)
+}
+
+pub fn base64_encode_url(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, std.enc.Base64.UrlNoPad)
+}
+
+pub fn base64_decode_std(s: str) -> Vec<u8> fails { ApiErr } {
+    let bytes: [u8] = s
+    try {
+        std.enc.base64_decode_vec_with(bytes, std.enc.Base64.Standard, std.enc.Base64Mode.Strict)?
+    } catch {
+        _ => fail ApiErr.Internal,
+    }
+}
+
+pub fn uuid_v4() -> str needs { std.sys.Random } fails { ApiErr } {
+    try {
+        let u: std.Uuid = std.Uuid.v4()?
+        std.Uuid.text(u)
+    } catch {
+        _ => fail ApiErr.Internal,
+    }
+}
+
+pub fn random_token() -> str needs { std.sys.Random } fails { ApiErr } {
+    try {
+        let b: Vec<u8> = std.sys.Random.bytes(32u64)?
+        base64_encode_url(b.view_of())
+    } catch {
+        _ => fail ApiErr.Internal,
+    }
+}
+
+pub fn json_str(s: str) -> str {
+    std.json.encode(s)
+}
+
+pub fn json_bool(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+pub fn is_valid_id(id: str) -> bool {
+    if id.len() == 0u64 || id.len() > 80u64 { return false }
+    let c0: u8 = id.byte(0u64)
+    if !((c0 >= 'a' && c0 <= 'z') || (c0 >= '0' && c0 <= '9')) { return false }
+    let idb: [u8] = id
+    for b in idb {
+        let ok: bool = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn is_uuid(s: str) -> bool {
+    if s.len() != 36u64 { return false }
+    for i in 0..36u64 {
+        let b: u8 = s.byte(i)
+        let dash: bool = i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64
+        if dash {
+            if b != '-' { return false }
+        } else {
+            let hex: bool = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+            if !hex { return false }
+        }
+    }
+    true
+}
+
+pub fn safe_path(p: str) -> bool {
+    if p.len() == 0u64 || p.len() > 240u64 { return false }
+    let b0: u8 = p.byte(0u64)
+    if b0 == '/' { return false }
+    let pbytes: [u8] = p
+    for b in pbytes {
+        if b == '\\' || b < 32u8 || b == ':' { return false }
+    }
+    let parts: Vec<str> = p.split("/")
+    for part in parts {
+        if part.len() == 0u64 || part == "." || part == ".." { return false }
+    }
+    true
+}
+
+pub fn lower_ascii(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let bytes: [u8] = s
+    for b in bytes {
+        if b >= 'A' && b <= 'Z' { out.push_byte(b + 32u8) } else { out.push_byte(b) }
+    }
+    try { out.to_str()? } catch { _ => "" }
+}
+
+pub fn find_opt(s: str, needle: str) -> Option<u64> {
+    try {
+        .Some(s.find(needle)?)
+    } catch {
+        _ => .None,
+    }
+}
+
+pub fn trim(s: str) -> str {
+    s.trim()
+}
+
+
+
+
+
+
+
+
+
+
+
+

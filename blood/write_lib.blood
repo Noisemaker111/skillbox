@@ -1,0 +1,350 @@
+namespace skillbox_server
+
+pub struct PublishResult {
+    pub id: str,
+    pub revision: str,
+    pub checksum: str,
+}
+
+pub fn str_list_json(items: Vec<str>) -> str {
+    let out: str = "["
+    for i in 0..items.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(json_str(items[i]))
+    }
+    out.push("]")
+    out
+}
+
+pub fn meta_json(id: str, m: SkillMeta) -> str {
+    let out: str = "{\"executorIntegrations\":${str_list_json(m.executor_integrations)},\"icon\":${m.icon_json},\"kind\":${json_str(m.kind)},\"members\":${str_list_json(m.members)},\"archived\":${json_bool(m.archived)},\"disabled\":${json_bool(m.disabled)},\"replacement\":"
+    if m.replacement is .Some(r) { out.push(json_str(r)) } else { out.push("null") }
+    out.push(",\"name\":${json_str(id)},\"title\":${json_str(m.title)},\"description\":${json_str(m.description)},\"tags\":${str_list_json(m.tags)},\"requirements\":${m.requirements_json},\"frontmatter\":${m.frontmatter_json},\"compatibility\":${json_str(m.compatibility)},\"harnessPolicy\":${m.harness_policy_json}}")
+    out
+}
+
+/// Approximates JS `a.localeCompare(b, "en-US")` for ASCII paths: case-insensitive primary
+/// order, then lowercase before uppercase on exact-letter ties.
+fn path_less(a: str, b: str) -> bool {
+    let la: str = lower_ascii(a)
+    let lb: str = lower_ascii(b)
+    if la != lb { return la < lb }
+    let n: u64 = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        let ca: u8 = a.byte(i)
+        let cb: u8 = b.byte(i)
+        if ca != cb {
+            let alow: bool = ca >= 'a' && ca <= 'z'
+            let blow: bool = cb >= 'a' && cb <= 'z'
+            if alow != blow { return alow }
+            return ca < cb
+        }
+    }
+    a.len() < b.len()
+}
+
+fn file_digest_checksum(files: Vec<SkillFile>) -> str {
+    let idxs: Vec<u64> = []
+    for i in 0..files.len() { idxs.push(i) }
+    let a: u64 = 1u64
+    while a < idxs.len() {
+        let key: u64 = idxs[a]
+        let key_path: str = files[key].path.clone()
+        let b: u64 = a
+        while b > 0u64 && path_less(key_path, files[idxs[b - 1u64]].path) {
+            idxs[b] = idxs[b - 1u64]
+            b -= 1u64
+        }
+        idxs[b] = key
+        a += 1u64
+    }
+    let json: str = "["
+    for i in 0..idxs.len() {
+        if i > 0u64 { json.push(",") }
+        let f: SkillFile = files[idxs[i]].clone()
+        json.push("[\"${f.path}\",\"${f.sha256}\",${json_bool(f.executable)}]")
+    }
+    json.push("]")
+    sha256_str(json)
+}
+
+fn loose_file_text(f: SkillFile) -> str {
+    let bytes: Vec<u8> = try { base64_decode_std(f.content)? } catch { _ => return "" }
+    try { std.text.from_utf8_slice(bytes.view_of())? } catch { _ => "" }
+}
+
+fn build_search_text(id: str, m: SkillMeta, files: Vec<SkillFile>) -> str {
+    let out: str = "${id} ${m.title} ${m.description}"
+    let tags: str = std.text.join(m.tags, " ")
+    if tags.len() > 0u64 { out.push(" "); out.push(tags) }
+    for f in files {
+        if f.path.ends_with(".md") {
+            let text: str = loose_file_text(f)
+            out.push(" ")
+            out.push(text)
+        }
+    }
+    out
+}
+
+fn parse_members_json(raw: str) -> Vec<str> {
+    parse_string_array(raw, 200u64)
+}
+
+pub fn publish(mut c: pg.Conn, p: Principal, id_in: str, files: Vec<SkillFile>, expected_revision: Option<str>, message_in: str, archive: bool, source_json: Option<str>, import_ref: Option<str>) -> PublishResult needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { ApiErr } {
+    let id: str = id_in.clone()
+    if !is_valid_id(id) { fail problem(400u16, "Invalid skill ID") }
+    let cap: str = if archive { "delete" } else if expected_revision is .None { "create" } else { "update" }
+    if !principal_permits(p, cap) { fail problem(403u16, "Publishing is not allowed") }
+    if expected_revision is .Some(_) && !can_read(mut c, p, id.clone())? { fail problem(403u16, "Publishing is not allowed") }
+    if expected_revision is .None && p.permissions is .None && !can_read(mut c, p, id.clone())? { fail problem(403u16, "Publishing is not allowed") }
+    if import_ref is .Some(_) && (p.role != "admin" || expected_revision is .Some(_)) { fail problem(400u16, "Reference IDs can only be restored for new entries by the owner") }
+    validate_files(files.clone())?
+    let meta: SkillMeta = metadata(id.clone(), files.clone())?
+    let revision: str = uuid_v4()?
+    let checksum: str = file_digest_checksum(files.clone())
+    let meta_str: str = meta_json(id.clone(), meta.clone())
+    let msg: str = if message_in.len() > 200u64 { message_in[0..200u64].clone() } else { message_in.clone() }
+
+    let _ = db_simple(mut c, "BEGIN")?
+    let _ = db_query(mut c, "SELECT pg_advisory_xact_lock(hashtext('skillbox-library-graph'))", [])?
+    let ex: pg.QueryResult = db_query(mut c,
+        "SELECT revision, kind, members::text, archived, disabled, replacement FROM skills WHERE id = $1",
+        [p_text(id.clone())])?
+    let has_existing: bool = ex.rows.len() > 0u64
+    let existing_rev: Option<str> = if has_existing && rt_opt_text(ex, 0u64, 0u64) is .Some(v) { .Some(v) } else { .None }
+    let expected_ok: bool = match (expected_revision, existing_rev) {
+        (.None, .None) => true,
+        (.Some(a), .Some(b)) => a == b,
+        _ => false,
+    }
+    if !expected_ok {
+        fail problem(409u16, "This skill changed. Reload before saving; your edit has not been overwritten.")
+    }
+    if archive && (!has_existing || rt_text(ex, 0u64, 1u64) != "skill") {
+        fail problem(403u16, "Only skills can be archived by this operation")
+    }
+    let prev_kind: str = if has_existing { rt_text(ex, 0u64, 1u64) } else { "skill".clone() }
+    let prev_members: Vec<str> = if has_existing { parse_members_json(rt_text(ex, 0u64, 2u64)) } else { [] }
+    let prev_archived: bool = if archive { true } else if has_existing { rt_bool(ex, 0u64, 3u64) } else { false }
+    let prev_disabled: bool = if has_existing { rt_bool(ex, 0u64, 4u64) } else { false }
+    let prev_replacement: Option<str> = if has_existing && rt_opt_text(ex, 0u64, 5u64) is .Some(r) { .Some(r) } else { .None }
+    if p.role != "admin" {
+        let same: bool = true
+        if meta.kind != prev_kind { same = false }
+        if meta.members != prev_members { same = false }
+        if meta.archived != prev_archived { same = false }
+        if meta.disabled != prev_disabled { same = false }
+        match (meta.replacement, prev_replacement) {
+            (.None, .None) => {}
+            (.Some(a), .Some(b)) => { if a != b { same = false } }
+            _ => { same = false }
+        }
+        if !same {
+                fail problem(403u16, "Only the owner can change bundles, disabled state, archival or replacements")
+        }
+    }
+    let nodes: Vec<BundleNode> = load_nodes(mut c)?
+    let graph: Vec<BundleNode> = []
+    for n in nodes { if n.id != id { graph.push(n.clone()) } }
+    graph.push(BundleNode { id: id.clone(), kind: meta.kind.clone(), members: meta.members.clone(), archived: meta.archived, disabled: meta.disabled })
+    if meta.replacement is .Some(rep) {
+        let found: bool = false
+        for n in graph { if n.id == rep && !n.archived { found = true } }
+        if !found {
+                fail problem(400u16, "Replacement must be an active skill or bundle")
+        }
+    }
+    let roots: Vec<str> = []
+    for n in graph { if n.kind == "bundle" && !n.archived { roots.push(n.id.clone()) } }
+    match expand_bundles(graph, roots, true) {
+        .Ok(_) => {}
+        .Err(e) => {
+                fail problem(400u16, e)
+        }
+    }
+    let search_text: str = build_search_text(id.clone(), meta.clone(), files.clone())
+    let (chars, pbytes, fcount, ecount) = package_metrics(files.clone())
+    let pkg_json: str = "{\"characters\":${chars},\"packageBytes\":${pbytes},\"fileCount\":${fcount},\"entryCharacters\":${ecount}}"
+    let members_json: str = str_list_json(meta.members)
+    let tags_json: str = str_list_json(meta.tags)
+    let files_str: str = files_json_full(files.clone())
+    let replacement_param: pg.Param = match meta.replacement { .Some(r) => p_text(r), .None => p_null() }
+    let ref_param: pg.Param = match import_ref { .Some(r) => p_text(r), .None => p_null() }
+    let _ = db_exec(mut c,
+        "INSERT INTO skills(id, reference_id, kind, members, archived, disabled, replacement, title, icon, package_metrics, description, compatibility, harness_policy, tags, revision, search_text) VALUES ($1, COALESCE($2::text, gen_random_uuid()::text), $3, $4::jsonb, $5, $6, $7, $8, $9::jsonb, $10::jsonb, $11, $12, $13::jsonb, $14::jsonb, $15, $16) ON CONFLICT(id) DO UPDATE SET kind=EXCLUDED.kind, members=EXCLUDED.members, archived=EXCLUDED.archived, disabled=EXCLUDED.disabled, replacement=EXCLUDED.replacement, title=EXCLUDED.title, icon=EXCLUDED.icon, package_metrics=EXCLUDED.package_metrics, description=EXCLUDED.description, compatibility=EXCLUDED.compatibility, harness_policy=EXCLUDED.harness_policy, tags=EXCLUDED.tags, revision=EXCLUDED.revision, search_text=EXCLUDED.search_text, updated_at=now()",
+        [p_text(id.clone()), ref_param, p_text(meta.kind.clone()), p_text(members_json), if meta.archived { p_text("true") } else { p_text("false") }, if meta.disabled { p_text("true") } else { p_text("false") }, replacement_param, p_text(meta.title.clone()), p_text(meta.icon_json.clone()), p_text(pkg_json), p_text(meta.description.clone()), p_text(meta.compatibility.clone()), p_text(meta.harness_policy_json.clone()), p_text(tags_json), p_text(revision.clone()), p_text(search_text)])?
+    if !has_existing && p.profile_id is .Some(pid) && !p.all_skills {
+        let _ = db_exec(mut c, "UPDATE profiles SET skill_ids = skill_ids || $1::jsonb, version = gen_random_uuid()::text WHERE id = $2", [p_text("[${json_str(id.clone())}]"), p_text(pid)])?
+    }
+    let source_param: pg.Param = match source_json { .Some(s) => p_text(s), .None => p_null() }
+    let _ = db_exec(mut c,
+        "INSERT INTO revisions(id, skill_id, files, metadata, source, checksum, message, author) VALUES ($1, $2, $3::jsonb, $4::jsonb, $5::jsonb, $6, $7, $8)",
+        [p_text(revision.clone()), p_text(id.clone()), p_text(files_str), p_text(meta_str), source_param, p_text(checksum.clone()), p_text(msg), p_text(p.name.clone())])?
+    let _ = record_event(mut c, p, "publish", .Some(id.clone()), ",\"revision\":${json_str(revision.clone())}")?
+    let _ = db_simple(mut c, "COMMIT")?
+    PublishResult { id, revision, checksum }
+}
+
+fn meta_from_skill_text(files: Vec<SkillFile>) -> str fails { ApiErr } {
+    for f in files {
+        if f.path == "SKILL.md" {
+            let text: str = file_text(f) ?? ""
+            let data: std.json.Value = parse_frontmatter_json(text)?
+            let fm: str = std.json.encode(data)
+            return "{\"frontmatter\":${fm}}".clone()
+        }
+    }
+    fail problem(400u16, "SKILL.md is required")
+}
+
+fn patch_skill_md(meta_json: str, files: Vec<SkillFile>, patches: Vec<(str, str)>) -> Vec<SkillFile> fails { ApiErr } {
+    let out: Vec<SkillFile> = []
+    for f in files {
+        if f.path == "SKILL.md" {
+            let text: str = match file_text(f) { .Some(t) => t, .None => fail problem(400u16, "Invalid Markdown frontmatter") }
+            let patched: str = match rewrite_skill_md(meta_json.clone(), text, patches)? {
+                .Some(s) => s,
+                .None => fail problem(400u16, "Invalid Markdown frontmatter"),
+            }
+            out.push(make_file("SKILL.md".clone(), patched, f.executable))
+        } else {
+            out.push(f.clone())
+        }
+    }
+    out
+}
+
+pub fn save_bundle(mut c: pg.Conn, p: Principal, id: str, title: str, description: str, members: Vec<str>, expected_revision: Option<str>) -> PublishResult needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { ApiErr } {
+    if p.role != "admin" { fail problem(403u16, "Administrator access required") }
+    if title.len() < 1u64 || title.len() > 160u64 || description.len() < 1u64 || description.len() > 3000u64 || members.len() > 200u64 { fail problem(400u16, "Invalid request") }
+    let previous_files: Vec<SkillFile> = []
+    let previous_meta: str = "{\"frontmatter\":{}}".clone()
+    if expected_revision is .Some(rev) {
+        let r: RevisionRow = revision_for(mut c, p.clone(), id.clone(), .Some(rev.clone()))?
+        previous_files = files_from_json(r.files_json)
+        previous_meta = r.metadata_json.clone()
+    }
+    let patches: Vec<(str, str)> = [("name".clone(), json_str(id.clone())), ("title".clone(), json_str(title.clone())), ("description".clone(), json_str(description.clone())), ("kind".clone(), json_str("bundle").clone()), ("members".clone(), str_list_json(members.clone()))]
+    let source: str = ""
+    let had_prev_md: bool = false
+    let prev_text: str = ""
+    for f in previous_files {
+        if f.path == "SKILL.md" { prev_text = file_text(f) ?? ""; had_prev_md = true }
+    }
+    if had_prev_md {
+        source = match rewrite_skill_md(previous_meta.clone(), prev_text, patches.clone())? {
+            .Some(s) => s,
+            .None => fail problem(400u16, "Invalid Markdown frontmatter"),
+        }
+    } else {
+        let body: str = "# ${title}\n\nLoad the relevant members from this bundle. Shared members appear once; instructions stay in their individual skills.\n"
+        let synthetic: str = "---\nx: y\n---\n${body}"
+        source = match rewrite_skill_md("{\"frontmatter\":{}}".clone(), synthetic, patches)? {
+            .Some(s) => s,
+            .None => fail problem(400u16, "Invalid Markdown frontmatter"),
+        }
+    }
+    let files: Vec<SkillFile> = []
+    for f in previous_files { if f.path != "SKILL.md" { files.push(f.clone()) } }
+    files.push(make_file("SKILL.md".clone(), source, false))
+    publish(mut c, p, id, files, expected_revision, "Update bundle composition".clone(), false, .None, .None)?
+}
+
+pub fn set_disabled(mut c: pg.Conn, p: Principal, id: str, disabled: bool, expected_revision: str) -> PublishResult needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { ApiErr } {
+    if p.role != "admin" { fail problem(403u16, "Only the owner can enable or disable entries") }
+    let r: RevisionRow = revision_for(mut c, p.clone(), id.clone(), .Some(expected_revision.clone()))?
+    let files: Vec<SkillFile> = files_from_json(r.files_json)
+    let patched: Vec<SkillFile> = patch_skill_md(r.metadata_json.clone(), files, [("disabled".clone(), json_bool(disabled))])?
+    let msg: str = if disabled { "Disable entry".clone() } else { "Enable entry".clone() }
+    publish(mut c, p, id, patched, .Some(expected_revision.clone()), msg, false, .None, .None)?
+}
+
+pub fn set_integrations(mut c: pg.Conn, p: Principal, id: str, integrations: Vec<str>, expected_revision: str) -> PublishResult needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { ApiErr } {
+    if !principal_permits(p, "update") { fail problem(403u16, "Update permission required") }
+    let r: RevisionRow = revision_for(mut c, p.clone(), id.clone(), .Some(expected_revision.clone()))?
+    let files: Vec<SkillFile> = files_from_json(r.files_json)
+    let patched: Vec<SkillFile> = patch_skill_md(r.metadata_json.clone(), files, [("executorIntegrations".clone(), str_list_json(integrations))])?
+    publish(mut c, p, id, patched, .Some(expected_revision.clone()), "Update Executor integrations".clone(), false, .None, .None)?
+}
+
+pub fn archive_skill(mut c: pg.Conn, p: Principal, id: str, expected_revision: str) -> PublishResult needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { ApiErr } {
+    if !principal_permits(p, "delete") { fail problem(403u16, "Delete permission required") }
+    let r: RevisionRow = revision_for(mut c, p.clone(), id.clone(), .None)?
+    let files: Vec<SkillFile> = files_from_json(r.files_json)
+    let meta_text: str = meta_from_skill_text(files.clone())?
+    let patched: Vec<SkillFile> = patch_skill_md(meta_text, files, [("archived".clone(), "true".clone())])?
+    publish(mut c, p, id, patched, .Some(expected_revision.clone()), "Archive skill".clone(), true, .None, .None)?
+}
+
+fn first8(s: str) -> str {
+    if s.len() > 8u64 { s[0..8u64].clone() } else { s.clone() }
+}
+
+pub fn restore_skill(mut c: pg.Conn, p: Principal, id: str, revision: str, expected_revision: str) -> PublishResult needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { ApiErr } {
+    let r: RevisionRow = revision_for(mut c, p.clone(), id.clone(), .Some(revision.clone()))?
+    let files: Vec<SkillFile> = files_from_json(r.files_json)
+    let src: Option<str> = if r.source_json == "null" { .None } else { .Some(r.source_json.clone()) }
+    publish(mut c, p, r.skill_id.clone(), files, .Some(expected_revision.clone()), "Restore ${first8(r.id)}", false, src, .None)?
+}
+
+
+
+pub fn set_icon(mut c: pg.Conn, p: Principal, id: str, icon_v: view std.json.Value, expected_revision: str) -> PublishResult needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { ApiErr } {
+    if !principal_permits(p, "update") { fail problem(403u16, "Update permission required") }
+    let r: RevisionRow = revision_for(mut c, p.clone(), id.clone(), .Some(expected_revision.clone()))?
+    let files: Vec<SkillFile> = files_from_json(r.files_json)
+    let source_icon: str = "null".clone()
+    let asset_path: str = ""
+    let asset_content: str = ""
+    if icon_v.is_object() && (fm_str(icon_v, "kind") ?? "") == "image" {
+        let src: str = fm_str(icon_v, "src") ?? ""
+        let ext: str = ""
+        let b64: str = ""
+        if src.starts_with("data:image/png;base64,") { ext = "png".clone(); b64 = src[22..src.len()].clone() }
+        else if src.starts_with("data:image/webp;base64,") { ext = "webp".clone(); b64 = src[23..src.len()].clone() }
+        else if src.starts_with("data:image/jpeg;base64,") { ext = "jpeg".clone(); b64 = src[23..src.len()].clone() }
+        if ext.len() == 0u64 || b64.len() == 0u64 || !base64_chars_ok(b64) { fail problem(400u16, "Choose an icon, emoji, or PNG/JPEG/WebP image under 24 KB") }
+        let bytes: Vec<u8> = base64_decode_std(b64.clone())?
+        if bytes.len() > 24_000u64 { fail problem(400u16, "Choose an icon, emoji, or PNG/JPEG/WebP image under 24 KB") }
+        let path: str = "assets/skillbox-icon.${ext}"
+        asset_path = path.clone()
+        asset_content = b64
+        source_icon = "{\"kind\":\"image\",\"src\":${json_str(path)}}"
+    } else if !icon_v.is_null() {
+        // Validate non-image icons through the shared parser, then emit canonical JSON.
+        let parsed_icon: std.json.Value = icon_v.to_owned()
+        let validated: Option<str> = match parse_icon_value(parsed_icon)? { .Some(s) => .Some(s), .None => .None }
+        match validated {
+            .Some(s) => source_icon = s,
+            .None => source_icon = "null".clone(),
+        }
+    }
+    let patched: Vec<SkillFile> = patch_skill_md(r.metadata_json.clone(), files, [("icon".clone(), source_icon)])?
+    files = []
+    for f in patched {
+        if asset_path.len() > 0u64 && f.path == asset_path { continue }
+        files.push(f.clone())
+    }
+    if asset_path.len() > 0u64 {
+        let bytes: Vec<u8> = base64_decode_std(asset_content.clone())?
+        files.push(SkillFile { path: asset_path, content: asset_content, sha256: sha256_hex(bytes.view_of()), size: bytes.len(), executable: false })
+    }
+    publish(mut c, p, id, files, .Some(expected_revision.clone()), "Update skill icon".clone(), false, .None, .None)?
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

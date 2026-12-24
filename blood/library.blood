@@ -1,0 +1,333 @@
+namespace skillbox_server
+
+pub fn db_simple(mut c: pg.Conn, sql: str) -> Vec<pg.QueryResult> needs { std.sys.Net, std.sys.Poll } fails { ApiErr } {
+    try {
+        c.simple_query(sql)?
+    } catch {
+        _ => fail ApiErr.Internal,
+    }
+}
+
+pub fn load_nodes(mut c: pg.Conn) -> Vec<BundleNode> needs { std.sys.Net, std.sys.Poll } fails { ApiErr } {
+    let r: pg.QueryResult = db_query(mut c, "SELECT id, kind, members::text, archived, disabled FROM skills ORDER BY id", [])?
+    let out: Vec<BundleNode> = []
+    let n: u64 = r.rows.len()
+    for i in 0..n {
+        out.push(BundleNode {
+            id: rt_text(r, i, 0u64),
+            kind: rt_text(r, i, 1u64),
+            members: parse_string_array(rt_text(r, i, 2u64), 200u64),
+            archived: rt_bool(r, i, 3u64),
+            disabled: rt_bool(r, i, 4u64),
+        })
+    }
+    out
+}
+
+pub fn authorized_ids(mut c: pg.Conn, p: Principal) -> Vec<str> needs { std.sys.Net, std.sys.Poll } fails { ApiErr } {
+    if p.all_skills { return [] }
+    let nodes: Vec<BundleNode> = load_nodes(mut c)?
+    match expand_bundles(nodes, p.skill_ids, false) {
+        .Ok(v) => v,
+        .Err(_) => [],
+    }
+}
+
+pub fn can_read(mut c: pg.Conn, p: Principal, id: str) -> bool needs { std.sys.Net, std.sys.Poll } fails { ApiErr } {
+    if p.all_skills { return true }
+    let r: pg.QueryResult = db_query(mut c, "SELECT disabled FROM skills WHERE id = $1", [p_text(id)])?
+    if r.rows.len() > 0u64 && rt_bool(r, 0u64, 0u64) { return false }
+    if vec_contains(p.skill_ids, id) { return true }
+    let ids: Vec<str> = authorized_ids(mut c, p)?
+    vec_contains(ids, id)
+}
+
+pub fn record_event(mut c: pg.Conn, p: Principal, operation: str, skill_id: Option<str>, extra: str) -> () needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { ApiErr } {
+    let eid: str = uuid_v4()?
+    let ctx: str = context_json_extra(p, extra)
+    let params: Vec<pg.Param> = []
+    params.push(p_text(eid))
+    params.push(p_text(p.id))
+    params.push(p_text(p.name))
+    params.push(p_text(ctx))
+    params.push(p_text(operation))
+    match skill_id {
+        .Some(id) => { params.push(p_text(id)) }
+        .None => { params.push(p_null()) }
+    }
+    let _ = db_exec(mut c, "INSERT INTO events(id, client_id, client_name, context, operation, skill_id) VALUES ($1, $2, $3, $4::jsonb, $5, $6)", params.view_of())?
+    ()
+}
+
+pub fn resolve_reference_id(mut c: pg.Conn, value: str) -> str needs { std.sys.Net, std.sys.Poll } fails { ApiErr } {
+    let uuid: str = ""
+    if value.starts_with("skill://") {
+        let rest: str = value[8..value.len()].clone()
+        if is_uuid(rest) { uuid = lower_ascii(rest) }
+    } else if is_uuid(value) {
+        uuid = lower_ascii(value)
+    }
+    if uuid.len() == 0u64 { return value.clone() }
+    let r: pg.QueryResult = db_query(mut c, "SELECT id FROM skills WHERE reference_id = $1", [p_text(uuid)])?
+    if r.rows.len() == 0u64 { fail problem(404u16, "Referenced skill is unavailable") }
+    rt_text(r, 0u64, 0u64)
+}
+
+pub struct RevisionRow {
+    pub id: str,
+    pub skill_id: str,
+    pub files_json: str,
+    pub metadata_json: str,
+    pub source_json: str,
+    pub checksum: str,
+    pub message: str,
+    pub author: str,
+    pub created_at: str,
+}
+
+pub fn revision_for(mut c: pg.Conn, p: Principal, id_in: str, revision: Option<str>) -> RevisionRow needs { std.sys.Net, std.sys.Poll } fails { ApiErr } {
+    let id: str = resolve_reference_id(mut c, id_in)?
+    if !can_read(mut c, p, id)? { fail problem(404u16, "Skill or revision not found") }
+    let r: pg.QueryResult = db_query(mut c, "SELECT revision FROM skills WHERE id = $1", [p_text(id.clone())])?
+    if r.rows.len() == 0u64 { fail problem(404u16, "Skill or revision not found") }
+    let current: str = rt_text(r, 0u64, 0u64)
+    let rev_id: str = match revision {
+        .Some(rev) => {
+            let t: str = rev.trim()
+            if t.len() == 0u64 || lower_ascii(t) == "latest" { current.clone() } else { t.clone() }
+        }
+        .None => current.clone(),
+    }
+    let q: pg.QueryResult = db_query(mut c,
+        "SELECT id, skill_id, files::text, metadata::text, COALESCE(source::text, 'null'), checksum, message, author, created_at::text FROM revisions WHERE id = $1 AND skill_id = $2",
+        [p_text(rev_id), p_text(id.clone())])?
+    if q.rows.len() == 0u64 { fail problem(404u16, "Skill or revision not found") }
+    RevisionRow {
+        id: rt_text(q, 0u64, 0u64),
+        skill_id: rt_text(q, 0u64, 1u64),
+        files_json: rt_text(q, 0u64, 2u64),
+        metadata_json: rt_text(q, 0u64, 3u64),
+        source_json: rt_text(q, 0u64, 4u64),
+        checksum: rt_text(q, 0u64, 5u64),
+        message: rt_text(q, 0u64, 6u64),
+        author: rt_text(q, 0u64, 7u64),
+        created_at: rt_text(q, 0u64, 8u64),
+    }
+}
+
+pub fn parse_value(raw: str) -> Option<std.json.Value> {
+    try {
+        .Some(std.json.Value.parse(raw)?)
+    } catch {
+        _ => .None,
+    }
+}
+
+pub fn files_from_json(raw: str) -> Vec<SkillFile> {
+    let out: Vec<SkillFile> = []
+    if parse_value(raw) is .Some(v) && v.is_array() {
+        let n: u64 = v.len()
+        for i in 0..n {
+            if v.at_view(i) is .Some(item) && item.is_object() {
+                let path: str = match item.get_view("path") { .Some(x) => x.as_str() ?? "", .None => "" }.clone()
+                let content: str = match item.get_view("content") { .Some(x) => x.as_str() ?? "", .None => "" }.clone()
+                let sha: str = match item.get_view("sha256") { .Some(x) => x.as_str() ?? "", .None => "" }.clone()
+                let size: u64 = match item.get_view("size") { .Some(x) => x.as_u64() ?? 0u64, .None => 0u64 }
+                let executable: bool = match item.get_view("executable") { .Some(x) => x.as_bool() ?? false, .None => false }
+                out.push(SkillFile { path, content, sha256: sha, size, executable })
+            }
+        }
+    }
+    out
+}
+
+pub fn files_list_json(files: Vec<SkillFile>) -> str {
+    let out: str = "["
+    let first: bool = true
+    for f in files {
+        if !first { out.push(",") }
+        first = false
+        out.push("{\"path\":${json_str(f.path)},\"sha256\":${json_str(f.sha256)},\"size\":${f.size},\"executable\":${json_bool(f.executable)}}")
+    }
+    out.push("]")
+    out
+}
+
+pub fn files_json_full(files: Vec<SkillFile>) -> str {
+    let out: str = "["
+    let first: bool = true
+    for f in files {
+        if !first { out.push(",") }
+        first = false
+        out.push("{\"path\":${json_str(f.path)},\"content\":${json_str(f.content)},\"sha256\":${json_str(f.sha256)},\"size\":${f.size},\"executable\":${json_bool(f.executable)}}")
+    }
+    out.push("]")
+    out
+}
+
+fn catalog_filter(p: Principal) -> Option<(str, Vec<str>)> {
+    if p.ctx_source == "web" { return .None }
+    let h: Option<str> = normalize_harness(p.ctx_harness)
+    if h is .None { return .None }
+    let harness: str = h ?? ""
+    if matching_product_tokens(harness) is .Some(tokens) {
+        return .Some((harness, tokens))
+    }
+    .None
+}
+
+fn append_in_params(mut sql: str, mut params: Vec<pg.Param>, values: Vec<str>) {
+    for i in 0..values.len() {
+        if i > 0u64 { sql.push(",") }
+        sql.push("$")
+        let idx: u64 = params.len() + 1u64
+        sql.push("${idx}")
+        params.push(p_text(values[i]))
+    }
+}
+
+fn harness_visible_sql(tokens: Vec<str>, mut params: Vec<pg.Param>) -> str {
+    let sql: str = "(harness_policy->>'mode' = 'any' OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(harness_policy->'products') AS product WHERE product IN ("
+    for i in 0..tokens.len() {
+        if i > 0u64 { sql.push(",") }
+        sql.push("$")
+        let idx: u64 = params.len() + 1u64
+        sql.push("${idx}")
+        params.push(p_text(tokens[i]))
+    }
+    sql.push(")))")
+    sql
+}
+
+/// Search/browse authorized skills. Returns the full JSON response body.
+pub fn search(mut c: pg.Conn, p: Principal, query_in: str, limit_opt: Option<u64>, offset_in: u64, include_archived: bool, include_disabled: bool, kinds: Vec<str>, include_metrics: bool) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { ApiErr } {
+    let query: str = query_in.trim()
+    let q_text: str = if query.len() > 300u64 { query[0..300].clone() } else { query.clone() }
+    let has_query: bool = q_text.len() > 0u64
+    let default_limit: u64 = if has_query { 20u64 } else { 500u64 }
+    let count: u64 = std.num.min(match limit_opt { .Some(l) => l, .None => default_limit }, 500u64)
+    let offset: u64 = offset_in
+    let is_admin: bool = p.role == "admin"
+    let params: Vec<pg.Param> = []
+
+    let conds: str = ""
+    if !p.all_skills {
+        let ids: Vec<str> = authorized_ids(mut c, p)?
+        if ids.len() == 0u64 { return "{\"items\":[],\"hasMore\":false,\"nextOffset\":null}" }
+        conds.push("id IN (")
+        append_in_params(mut conds, mut params, ids)
+        conds.push(") AND ")
+    }
+    let only_skill: bool = kinds.len() == 1u64 && kinds[0] == "skill"
+    let only_bundle: bool = kinds.len() == 1u64 && kinds[0] == "bundle"
+    if only_skill {
+        conds.push("kind = 'skill' AND ")
+    } else if only_bundle {
+        conds.push("kind = 'bundle' AND ")
+    } else {
+        conds.push("kind IN ('skill','bundle') AND ")
+    }
+    if !(include_archived && is_admin) { conds.push("archived = false AND ") }
+    if !(include_disabled && is_admin) { conds.push("disabled = false AND ") }
+    let ts_idx: u64 = 0u64
+    let like_idx: u64 = 0u64
+    if has_query {
+        params.push(p_text(q_text.clone()))
+        ts_idx = params.len()
+        params.push(p_text("%${q_text}%"))
+        like_idx = params.len()
+        conds.push("(to_tsvector('english', search_text) @@ websearch_to_tsquery('english', $")
+        conds.push("${ts_idx}")
+        conds.push(") OR id ILIKE $")
+        conds.push("${like_idx}")
+        conds.push(" OR description ILIKE $")
+        conds.push("${like_idx}")
+        conds.push(") AND ")
+    }
+
+    // Trim a trailing " AND " from conditions.
+    let base_conds: str = conds.clone()
+    if base_conds.ends_with(" AND ") { base_conds = base_conds[0..base_conds.len() - 5u64].clone() }
+    let base_conds_final: str = if base_conds.len() == 0u64 { "true".clone() } else { base_conds }
+
+    // Compatibility filter metadata (computed before the harness visibility filter is applied).
+    let filter: Option<(str, Vec<str>)> = catalog_filter(p)
+    let extras_json: str = ""
+    let has_extras: bool = false
+    let where_sql: str = base_conds_final.clone()
+    if filter is .Some(f) {
+        let harness: str = f.0
+        let tokens: Vec<str> = f.1
+        let visible_sql: str = harness_visible_sql(tokens, mut params)
+        where_sql.push(" AND ")
+        where_sql.push(visible_sql)
+        let skipped_sql: str = "SELECT count(*)::int FROM skills WHERE (${base_conds_final}) AND NOT ${visible_sql}"
+        let sr: pg.QueryResult = db_query(mut c, skipped_sql, params.view_of())?
+        let skipped: i64 = rt_i64(sr, 0u64, 0u64)
+        extras_json = "{\"harness\":${json_str(harness)},\"filtered\":true,\"skipped\":${skipped}"
+        if is_admin {
+            let ids_sql: str = "SELECT id FROM skills WHERE (${base_conds_final}) AND NOT ${visible_sql} ORDER BY id LIMIT 200"
+            let ir: pg.QueryResult = db_query(mut c, ids_sql, params.view_of())?
+            extras_json.push(",\"skippedIds\":[")
+            for i in 0..ir.rows.len() {
+                if i > 0u64 { extras_json.push(",") }
+                extras_json.push(json_str(rt_text(ir, i, 0u64)))
+            }
+            extras_json.push("]")
+        }
+        extras_json.push("}")
+        has_extras = true
+    }
+
+    let sql: str = "SELECT row_to_json(t)::text FROM (SELECT reference_id AS \"referenceId\", icon, id, kind, members, archived, disabled, replacement, title, description, compatibility, harness_policy AS \"harnessPolicy\", tags, revision, updated_at::text AS \"updatedAt\""
+    if include_metrics && is_admin {
+        sql.push(",(package_metrics->>'characters')::int AS \"characters\",(package_metrics->>'packageBytes')::int AS \"packageBytes\",(package_metrics->>'fileCount')::int AS \"fileCount\",(package_metrics->>'entryCharacters')::int AS \"entryCharacters\",(SELECT e.created_at::text FROM events e WHERE e.skill_id=skills.id AND e.operation IN ('load','read_file','bundle') AND e.context->>'source' IN ('mcp','cli') ORDER BY e.created_at DESC LIMIT 1) AS \"lastAgentReadAt\",(SELECT e.client_name FROM events e WHERE e.skill_id=skills.id AND e.operation IN ('load','read_file','bundle') AND e.context->>'source' IN ('mcp','cli') ORDER BY e.created_at DESC LIMIT 1) AS \"lastAgentReadBy\",(SELECT e.created_at::text FROM events e WHERE e.skill_id=skills.id AND e.operation='reported_use' ORDER BY e.created_at DESC LIMIT 1) AS \"lastUsedAt\",(SELECT count(*)::int FROM events e WHERE e.skill_id=skills.id AND e.operation IN ('load','read_file','bundle') AND e.context->>'source' IN ('mcp','cli')) AS \"readCount\",(SELECT count(*)::int FROM events e WHERE e.skill_id=skills.id AND e.operation='reported_use') AS \"usageCount\"")
+    }
+    sql.push(" FROM skills WHERE (")
+    sql.push(where_sql)
+    sql.push(")")
+    if has_query {
+        sql.push(" ORDER BY ts_rank(to_tsvector('english', search_text), websearch_to_tsquery('english', $")
+        sql.push("${ts_idx}")
+        sql.push(")) DESC, id")
+    } else {
+        sql.push(" ORDER BY id")
+    }
+    params.push(p_text("${count + 1u64}"))
+    sql.push(" LIMIT $")
+    sql.push("${params.len()}")
+    sql.push("::int")
+    params.push(p_text("${offset}"))
+    sql.push(" OFFSET $")
+    sql.push("${params.len()}")
+    sql.push("::int")
+    sql.push(") t")
+
+    let r: pg.QueryResult = db_query(mut c, sql, params.view_of())?
+    let has_more: bool = r.rows.len() > count
+    let page_n: u64 = if has_more { count } else { r.rows.len() }
+    let items: str = "["
+    for i in 0..page_n {
+        if i > 0u64 { items.push(",") }
+        items.push(rt_text(r, i, 0u64))
+    }
+    items.push("]")
+    let next_val: str = if has_more { "${offset + count}" } else { "null" }
+    let body: str = "{\"items\":${items},\"hasMore\":${json_bool(has_more)},\"nextOffset\":${next_val}"
+    if has_extras { body.push(",\"compatibility\":${extras_json}") }
+    body.push("}")
+    let op: str = if has_query { "search" } else { "browse" }
+    record_event(mut c, p, op, .None, "")?
+    body
+}
+
+
+
+
+
+
+
+
+
+
+

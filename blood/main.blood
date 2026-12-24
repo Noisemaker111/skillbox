@@ -1,0 +1,753 @@
+namespace skillbox_server
+
+fn release_db(move db: std.sync.Shared<std.sync.Mutex<Vec<pg.Conn>>>) needs { std.sys.Net, std.sys.Poll } {
+    std.sync.Shared.release_mutex_with<Vec<pg.Conn>>(move db, |move conns: Vec<pg.Conn>| {
+        for c in move conns { pg.Conn.close(move c) }
+    })
+}
+
+fn cleanup_after_error(mut conns: Vec<pg.Conn>) needs { std.sys.Net, std.sys.Poll } {
+    if conns.len() > 0u64 {
+        let dirty: bool = conns[0u64].is_closed() || !(conns[0u64].tx_status() is .Idle)
+        if dirty { reset_conns(mut conns) }
+    }
+}
+
+fn reset_conns(mut conns: Vec<pg.Conn>) needs { std.sys.Net, std.sys.Poll } {
+    while conns.len() > 0u64 {
+        let popped: Option<pg.Conn> = try { .Some(conns.pop()?) } catch { _ => return }
+        match popped {
+            .Some(cn) => pg.Conn.close(move cn),
+            .None => {},
+        }
+    }
+}
+
+layer SkillboxApp: http.App needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, std.sys.Fs } {
+    let login_window: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let login_count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let db: std.sync.Shared<std.sync.Mutex<Vec<pg.Conn>>> = std.sync.Shared.new_mutex<Vec<pg.Conn>>(Vec.new<pg.Conn>())
+    defer release_db(move db)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/healthz", 0u32)?
+        b.add(http.Method.Post, "/api/login", 1u32)?
+        b.add(http.Method.Post, "/api/logout", 2u32)?
+        b.add(http.Method.Get, "/api/me", 3u32)?
+        b.add(http.Method.Get, "/api/skills", 4u32)?
+        b.add(http.Method.Get, "/api/skills/{id}", 5u32)?
+        b.add(http.Method.Get, "/api/skills/{id}/manifest", 6u32)?
+        b.add(http.Method.Get, "/api/skills/{id}/file", 7u32)?
+        b.add(http.Method.Get, "/api/skills/{id}/bundle", 8u32)?
+        b.add(http.Method.Get, "/api/skills/{id}/history", 9u32)?
+        b.add(http.Method.Get, "/api/skill-references/{referenceId}", 18u32)?
+        b.add(http.Method.Put, "/api/skills/{id}", 10u32)?
+        b.add(http.Method.Patch, "/api/skills/{id}/status", 11u32)?
+        b.add(http.Method.Patch, "/api/skills/{id}/icon", 12u32)?
+        b.add(http.Method.Patch, "/api/skills/{id}/integrations", 13u32)?
+        b.add(http.Method.Delete, "/api/skills/{id}", 14u32)?
+        b.add(http.Method.Post, "/api/skills/{id}/restore", 15u32)?
+        b.add(http.Method.Put, "/api/bundles/{id}", 16u32)?
+        b.add(http.Method.Get, "/api/profiles", 19u32)?
+        b.add(http.Method.Post, "/api/profiles", 20u32)?
+        b.add(http.Method.Put, "/api/profiles/{id}", 21u32)?
+        b.add(http.Method.Delete, "/api/profiles/{id}", 22u32)?
+        b.add(http.Method.Get, "/api/clients", 23u32)?
+        b.add(http.Method.Post, "/api/clients", 24u32)?
+        b.add(http.Method.Patch, "/api/clients/{id}", 25u32)?
+        b.add(http.Method.Post, "/api/skills/{id}/proposals", 26u32)?
+        b.add(http.Method.Get, "/api/proposals", 27u32)?
+        b.add(http.Method.Get, "/api/proposals/{id}", 28u32)?
+        b.add(http.Method.Post, "/api/proposals/{id}/review", 29u32)?
+        b.add(http.Method.Get, "/api/events", 30u32)?
+        b.add(http.Method.Post, "/mcp", 31u32)?
+        b.add(http.Method.Get, "/mcp", 32u32)?
+        b.add(http.Method.Delete, "/mcp", 33u32)?
+        b.add(http.Method.Get, "/assets/*path", 34u32)?
+        b.add(http.Method.Get, "/bootstrap/SKILL.md", 35u32)?
+        b.add(http.Method.Get, "/cli/skillbox.mjs", 36u32)?
+        b.add(http.Method.Get, "/cli/package.mjs", 37u32)?
+        b.add(http.Method.Get, "/favicon.svg", 38u32)?
+        b.add(http.Method.Get, "/*rest", 39u32)?
+        b.add(http.Method.Get, "/api/skill-compatibility", 17u32)?
+        b.add(http.Method.Post, "/api/skill-recommendations", 40u32)?
+        b.add(http.Method.Post, "/api/imports/github/preview", 41u32)?
+        b.add(http.Method.Post, "/api/imports/github/publish", 42u32)?
+        b.add(http.Method.Get, "/api/settings/ai-gateway", 43u32)?
+        b.add(http.Method.Put, "/api/settings/ai-gateway", 44u32)?
+        b.add(http.Method.Get, "/api/settings/executor", 45u32)?
+        b.add(http.Method.Put, "/api/settings/executor", 46u32)?
+        b.add(http.Method.Post, "/api/executor/connect", 47u32)?
+        b.add(http.Method.Post, "/api/executor/disconnect", 48u32)?
+        b.add(http.Method.Get, "/api/executor/callback", 49u32)?
+        b.add(http.Method.Get, "/api/executor/integrations", 50u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) {
+            return secure(res)
+        }
+        let response: http.Response = std.sync.Shared.with_mutex<Vec<pg.Conn>, http.Response>(db, |mut conns: Vec<pg.Conn>| -> http.Response {
+            if conns.len() == 0u64 {
+                let db_url: str = std.sys.Env.var("DATABASE_URL") ?? "postgres://skillbox:skillbox@127.0.0.1:55432/skillbox?sslmode=disable"
+                let cfg: pg.Config = try { pg.Config.from_url(db_url)? } catch { _ => return problem_response(500u16, "Internal service error") }
+                let cn: pg.Conn = try { pg.connect(cfg)? } catch { _ => return problem_response(500u16, "Internal service error") }
+                conns.push(move cn)
+            }
+            let result: http.Response = try {
+                handle_route(mut req, mut conns[0u64], login_window, login_count)?
+            } catch {
+                ApiErr.Problem { status, message } => {
+                    cleanup_after_error(mut conns)
+                    problem_response(status, message)
+                },
+                ApiErr.Internal => {
+                    reset_conns(mut conns)
+                    problem_response(500u16, "Internal service error")
+                }
+            }
+            if conns.len() > 0u64 && conns[0u64].is_closed() {
+                reset_conns(mut conns)
+            }
+            result
+        })
+        secure(response)
+    }
+}
+
+pub fn secure(move res: http.Response) -> http.Response {
+    let r: http.Response = move res
+    let r1: http.Response = r.with_header("X-Content-Type-Options", "nosniff")
+    let r2: http.Response = r1.with_header("Referrer-Policy", "no-referrer")
+    let r3: http.Response = r2.with_header("X-Frame-Options", "DENY")
+    let r4: http.Response = if r3.header("cache-control") is .Some(_) { r3 } else { r3.with_header("Cache-Control", "no-store") }
+    let r5: http.Response = r4.with_header("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
+    r5
+}
+
+pub fn problem_response(status: u16, message: str) -> http.Response {
+    let body: str = "{\"error\":${json_str(message)}}"
+    http.Response.text(status, move body.clone()).with_content_type("application/json")
+}
+
+pub fn json_response(status: u16, body: str) -> http.Response {
+    http.Response.text(status, move body.clone()).with_content_type("application/json")
+}
+
+fn parse_expected_revision(body: std.json.Value, nullable: bool) -> Option<str> fails { ApiErr } {
+    if body.get_view("expectedRevision") is .Some(x) {
+        if x.is_null() {
+            if nullable { return .None }
+            fail problem(400u16, "Invalid request")
+        }
+        if x.as_str() is .Some(s) { return .Some(s.clone()) }
+    }
+    fail problem(400u16, "Invalid request")
+}
+
+fn parse_optional_message(body: std.json.Value) -> str fails { ApiErr } {
+    if body.get_view("message") is .Some(x) {
+        if x.is_null() { return "Update skill".clone() }
+        if x.as_str() is .Some(s) {
+            if s.len() > 200u64 { fail problem(400u16, "Invalid request") }
+            return s.clone()
+        }
+        fail problem(400u16, "Invalid request")
+    }
+    "Update skill".clone()
+}
+pub fn parse_body(req: http.Request) -> std.json.Value fails { ApiErr } {
+    let bytes: [u8] = req.body_bytes()
+    let parsed: std.json.Value = try {
+        std.json.Value.parse_bytes(bytes)?
+    } catch {
+        _ => fail problem(400u16, "Invalid request"),
+    }
+    parsed
+}
+
+pub fn value_str(v: view std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(field) && field.as_str() is .Some(s) {
+        return .Some(s.clone())
+    }
+    .None
+}
+
+pub fn value_bool(v: view std.json.Value, key: str) -> Option<bool> {
+    if v.get_view(key) is .Some(field) && field.as_bool() is .Some(b) {
+        return .Some(b)
+    }
+    .None
+}
+
+fn query_param_raw(req: http.Request, name: str) -> Option<str> {
+    let bytes: [u8] = req.query()
+    let raw: str = try { std.bytes.to_str(bytes)? } catch { _ => return .None }
+    if raw.len() == 0u64 { return .None }
+    let parts: Vec<str> = raw.split("&")
+    for part in parts {
+        if part.len() == 0u64 { continue }
+        if find_opt(part, "=") is .Some(i) {
+            let k: str = part[0..i]
+            if url_decode(k) == name {
+                let val: str = part[i + 1u64..part.len()]
+                return .Some(url_decode(val))
+            }
+        } else if url_decode(part) == name {
+            return .Some("")
+        }
+    }
+    .None
+}
+
+pub fn query_param(req: http.Request, name: str) -> Option<str> {
+    query_param_raw(req, name)
+}
+
+fn parse_opt_query_u64(req: http.Request, name: str, min: u64, max: u64) -> Option<u64> fails { ApiErr } {
+    if query_param(req, name) is .Some(raw) {
+        if raw.len() == 0u64 { fail problem(400u16, "Invalid request") }
+        let v: u64 = try { std.num.parse_u64(raw)? } catch { _ => fail problem(400u16, "Invalid request") }
+        if v < min || v > max { fail problem(400u16, "Invalid request") }
+        return .Some(v)
+    }
+    .None
+}
+
+pub fn url_decode(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let bytes: [u8] = s
+    let n: u64 = bytes.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = bytes[i]
+        if b == '+' {
+            out.push_byte(' ')
+            i += 1u64
+        } else if b == '%' && i + 2u64 < n {
+            let h1: u8 = bytes[i + 1u64]
+            let h2: u8 = bytes[i + 2u64]
+            let v1: i64 = hex_val(h1)
+            let v2: i64 = hex_val(h2)
+            if v1 >= 0i64 && v2 >= 0i64 {
+                let code: u8 = (v1 * 16i64 + v2).to_u8()
+                out.push_byte(code)
+                i += 3u64
+            } else {
+                out.push_byte('%')
+                i += 1u64
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    try { out.to_str()? } catch { _ => "" }
+}
+
+fn hex_val(b: u8) -> i64 {
+    if b >= '0' && b <= '9' { return (b - '0').to_i64() }
+    if b >= 'a' && b <= 'f' { return (b - 'a').to_i64() + 10i64 }
+    if b >= 'A' && b <= 'F' { return (b - 'A').to_i64() + 10i64 }
+    -1i64
+}
+
+fn opt_extension(path: str) -> str {
+    let n: u64 = path.len()
+    let i: u64 = n
+    while i > 0u64 {
+        i -= 1u64
+        let b: u8 = path.byte(i)
+        if b == '.' { return path[i + 1u64..n].clone() }
+        if b == '/' { break }
+    }
+    "".clone()
+}
+
+fn content_type_for(path: str) -> str {
+    let ext: str = lower_ascii(opt_extension(path))
+    if ext == "js" || ext == "mjs" { return "text/javascript" }
+    if ext == "css" { return "text/css" }
+    if ext == "html" { return "text/html; charset=utf-8" }
+    if ext == "svg" { return "image/svg+xml" }
+    if ext == "png" { return "image/png" }
+    if ext == "jpg" || ext == "jpeg" { return "image/jpeg" }
+    if ext == "webp" { return "image/webp" }
+    if ext == "gif" { return "image/gif" }
+    if ext == "ico" { return "image/x-icon" }
+    if ext == "woff2" { return "font/woff2" }
+    if ext == "woff" { return "font/woff" }
+    if ext == "json" { return "application/json" }
+    if ext == "md" { return "text/markdown; charset=utf-8" }
+    "application/octet-stream"
+}
+
+fn read_static_bytes(rel: str) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Env } {
+    let root: str = std.sys.Env.var("SKILLBOX_ROOT") ?? "."
+    let path: str = if root == "." { "./${rel}" } else if root.ends_with("/") { "${root}${rel}" } else { "${root}/${rel}" }
+    let exists: bool = try { std.sys.Fs.exists(path.clone())? } catch { _ => false }
+    if !exists { return .None }
+    try { .Some(std.sys.Fs.read(path)?) } catch { _ => .None }
+}
+
+fn handle_static_route(mut req: http.Request, rid: u32) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    if rid == 34u32 {
+        let rest: str = req.param(0u64) ?? ""
+        if rest.len() == 0u64 || rest.contains("..") || rest.contains("\\") { return http.Response.status(404u16) }
+        match read_static_bytes("dist/assets/${rest}") {
+            .Some(bytes) => {
+                let ct: str = content_type_for(rest)
+                return http.Response.bytes(200u16, move bytes).with_content_type(ct)
+            }
+            .None => return spa_fallback(),
+        }
+    }
+    if rid == 35u32 {
+        match read_static_bytes("bootstrap/SKILL.md") {
+            .Some(bytes) => return http.Response.bytes(200u16, move bytes).with_content_type("text/plain; charset=UTF-8"),
+            .None => return http.Response.status(404u16),
+        }
+    }
+    if rid == 36u32 {
+        match read_static_bytes("cli/skillbox.mjs") {
+            .Some(bytes) => return http.Response.bytes(200u16, move bytes).with_content_type("text/javascript"),
+            .None => return http.Response.status(404u16),
+        }
+    }
+    if rid == 37u32 {
+        match read_static_bytes("cli/package.mjs") {
+            .Some(bytes) => return http.Response.bytes(200u16, move bytes).with_content_type("text/javascript"),
+            .None => return http.Response.status(404u16),
+        }
+    }
+    if rid == 38u32 {
+        match read_static_bytes("dist/favicon.svg") {
+            .Some(bytes) => return http.Response.bytes(200u16, move bytes).with_content_type("image/svg+xml").with_header("Cache-Control", "public, max-age=86400"),
+            .None => return http.Response.status(404u16),
+        }
+    }
+    // SPA fallback
+    spa_fallback()
+}
+
+fn spa_fallback() -> http.Response needs { std.sys.Fs, std.sys.Env } {
+    match read_static_bytes("dist/index.html") {
+        .Some(bytes) => http.Response.bytes(200u16, move bytes).with_content_type("text/html; charset=UTF-8"),
+        .None => http.Response.text(200u16, "Skillbox API is running. Build the web UI to open the library.").with_content_type("text/plain; charset=UTF-8"),
+    }
+}
+fn strip_trailing_slash(s: str) -> str {
+    if s.ends_with("/") { return s[0..s.len() - 1u64].clone() }
+    s.clone()
+}
+
+fn is_allowed_origin(origin: str) -> bool needs { std.sys.Env } {
+    let app: str = std.sys.Env.var("SKILLBOX_ORIGIN") ?? "http://127.0.0.1:4791"
+    if strip_trailing_slash(app) == origin { return true }
+    if std.sys.Env.var("SKILLBOX_ALLOWED_ORIGINS") is .Some(raw) {
+        for item in raw.split(",") {
+            let t: str = item.trim()
+            if t.len() > 0u64 && strip_trailing_slash(t) == origin { return true }
+        }
+    }
+    false
+}
+
+fn check_origin(req: http.Request) -> () needs { std.sys.Env } fails { ApiErr } {
+    let pathb: [u8] = req.path()
+    let path: str = try { std.bytes.to_str(pathb)? } catch { _ => "" }
+    if !path.starts_with("/api/") { return () }
+    let m: http.Method = req.method()
+    if m == http.Method.Get || m == http.Method.Head { return () }
+    let provided: Option<str> = req.header("origin")
+    if provided is .Some(origin) {
+        if !is_allowed_origin(origin) { fail problem(403u16, "Origin not allowed") }
+    }
+    if req.header("authorization") is .None {
+        let ok: bool = if provided is .Some(origin) { is_allowed_origin(origin) } else { false }
+        if !ok { fail problem(403u16, "Origin is required") }
+    }
+    ()
+}
+
+fn handle_route(mut req: http.Request, mut c: pg.Conn, login_window: std.sync.Atomic<u64>, login_count: std.sync.Atomic<u64>) -> http.Response needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, std.sys.Fs } fails { ApiErr } {
+    let rid: u32 = req.route_id()
+    check_origin(req)?
+    if rid >= 34u32 {
+        return handle_static_route(mut req, rid)
+    }
+    if rid == 0u32 {
+        let r: pg.QueryResult = db_query(mut c, "select 1", [])?
+        if r.rows.len() == 0u64 { fail ApiErr.Internal }
+        return json_response(200u16, "{\"ok\":true,\"service\":\"skillbox\"}")
+    }
+    if rid == 1u32 {
+        return handle_login(req, mut c, login_window, login_count)?
+    }
+    if rid == 2u32 {
+        return handle_logout(req, mut c)?
+    }
+    if rid == 3u32 {
+        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let p: Principal = authenticate(mut c, req, true, configured)?
+        let body: str = "{\"name\":${json_str(p.name)},\"role\":${json_str(p.role)}}"
+        return json_response(200u16, body)
+    }
+    if rid == 4u32 {
+        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let p: Principal = authenticate(mut c, req, true, configured)?
+        let query: str = query_param(req, "query") ?? ""
+        let limit_opt: Option<u64> = parse_opt_query_u64(req, "limit", 1u64, 500u64)?
+        let offset: u64 = match parse_opt_query_u64(req, "offset", 0u64, 9_007_199_254_740_991u64)? { .Some(v) => v, .None => 0u64 }
+        let include_archived: bool = (query_param(req, "includeArchived") ?? "false") == "true"
+        let include_disabled: bool = (query_param(req, "includeDisabled") ?? "false") == "true"
+        let kind_raw: str = query_param(req, "kind") ?? ""
+        if kind_raw.len() > 0u64 && kind_raw != "skill" && kind_raw != "bundle" && kind_raw != "all" { fail problem(400u16, "Invalid request") }
+        let metrics: bool = (query_param(req, "metrics") ?? "false") == "true"
+        let kinds: Vec<str> = if kind_raw == "skill" { ["skill".clone()] } else if kind_raw == "bundle" { ["bundle".clone()] } else { ["skill".clone(), "bundle".clone()] }
+        let body: str = search(mut c, p, query, limit_opt, offset, include_archived, include_disabled, kinds, metrics)?
+        return json_response(200u16, body)
+    }
+    if rid == 5u32 {
+        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let p: Principal = authenticate(mut c, req, true, configured)?
+        let id: str = req.param(0u64) ?? ""
+        let revision: Option<str> = query_param(req, "revision")
+        let body: str = load_skill(mut c, p, id, revision)?
+        return json_response(200u16, body)
+    }
+    if rid == 7u32 {
+        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let p: Principal = authenticate(mut c, req, true, configured)?
+        let id: str = req.param(0u64) ?? ""
+        let revision: str = query_param(req, "revision") ?? ""
+        let path: str = query_param(req, "path") ?? ""
+        if revision.len() == 0u64 || path.len() == 0u64 { fail problem(400u16, "Invalid request") }
+        let body: str = read_skill_file(mut c, p, id, revision, path)?
+        return json_response(200u16, body)
+    }
+    if rid == 8u32 {
+        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let p: Principal = authenticate(mut c, req, true, configured)?
+        let id: str = req.param(0u64) ?? ""
+        let revision: Option<str> = query_param(req, "revision")
+        let body: str = bundle_response(mut c, p, id, revision)?
+        return json_response(200u16, body)
+    }
+    if rid == 9u32 {
+        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let p: Principal = authenticate(mut c, req, true, configured)?
+        let id: str = req.param(0u64) ?? ""
+        let body: str = history_response(mut c, p, id)?
+        return json_response(200u16, body)
+    }
+    if rid == 18u32 {
+        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let p: Principal = authenticate(mut c, req, true, configured)?
+        let ref_id: str = req.param(0u64) ?? ""
+        let body: str = resolve_skill_reference(mut c, p, ref_id)?
+        return json_response(200u16, body)
+    }
+    if rid == 10u32 {
+        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let p: Principal = authenticate(mut c, req, true, configured)?
+        let id: str = req.param(0u64) ?? ""
+        let body: std.json.Value = parse_body(req)?
+        if !body.is_object() { fail problem(400u16, "Invalid request") }
+        let expected: Option<str> = parse_expected_revision(body, true)?
+        let files: Vec<SkillFile> = match body.get_view("files") {
+            .Some(fv) => parse_files_value(fv)?,
+            .None => fail problem(400u16, "Invalid request"),
+        }
+        let message: str = parse_optional_message(body)?
+        let res: PublishResult = publish(mut c, p, id, files, expected, message, false, .None, .None)?
+        let resp: str = "{\"id\":${json_str(res.id)},\"revision\":${json_str(res.revision)},\"checksum\":${json_str(res.checksum)}}"
+        return json_response(200u16, resp)
+    }
+    if rid == 11u32 {
+        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let p: Principal = authenticate(mut c, req, true, configured)?
+        let id: str = req.param(0u64) ?? ""
+        let body: std.json.Value = parse_body(req)?
+        if !body.is_object() { fail problem(400u16, "Invalid request") }
+        let disabled: bool = value_bool(body, "disabled") ?? fail problem(400u16, "Invalid request")
+        let expected: str = value_str(body, "expectedRevision") ?? fail problem(400u16, "Invalid request")
+        let res: PublishResult = set_disabled(mut c, p, id, disabled, expected)?
+        let resp: str = "{\"id\":${json_str(res.id)},\"revision\":${json_str(res.revision)},\"checksum\":${json_str(res.checksum)}}"
+        return json_response(200u16, resp)
+    }
+    if rid == 12u32 {
+        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let p: Principal = authenticate(mut c, req, true, configured)?
+        let id: str = req.param(0u64) ?? ""
+        let body: std.json.Value = parse_body(req)?
+        if !body.is_object() { fail problem(400u16, "Invalid request") }
+        let expected: str = value_str(body, "expectedRevision") ?? fail problem(400u16, "Invalid request")
+        let null_icon: std.json.Value = std.json.Value.Null
+        let res: PublishResult = if body.get_view("icon") is .Some(icon_view) {
+            set_icon(mut c, p, id, icon_view, expected)?
+        } else {
+            set_icon(mut c, p, id, null_icon, expected)?
+        }
+        let resp: str = "{\"id\":${json_str(res.id)},\"revision\":${json_str(res.revision)},\"checksum\":${json_str(res.checksum)}}"
+        return json_response(200u16, resp)
+    }
+    if rid == 13u32 {
+        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let p: Principal = authenticate(mut c, req, true, configured)?
+        let id: str = req.param(0u64) ?? ""
+        let body: std.json.Value = parse_body(req)?
+        if !body.is_object() { fail problem(400u16, "Invalid request") }
+        let expected: str = value_str(body, "expectedRevision") ?? fail problem(400u16, "Invalid request")
+        let integrations: Vec<str> = []
+        let iv: view std.json.Value = match body.get_view("integrations") { .Some(x) => x, .None => fail problem(400u16, "Invalid request") }
+        if !iv.is_array() || iv.len() > 30u64 { fail problem(400u16, "Invalid request") }
+        for i in 0..iv.len() {
+            let item: view std.json.Value = match iv.at_view(i) { .Some(x) => x, .None => fail problem(400u16, "Invalid request") }
+            let s: str = match item.as_str() { .Some(x) => x.clone(), .None => fail problem(400u16, "Invalid request") }
+            if !all_integration_chars(s) || s.len() == 0u64 || s.len() > 100u64 { fail problem(400u16, "Invalid request") }
+            integrations.push(s)
+        }
+        let res: PublishResult = set_integrations(mut c, p, id, integrations, expected)?
+        let resp: str = "{\"id\":${json_str(res.id)},\"revision\":${json_str(res.revision)},\"checksum\":${json_str(res.checksum)}}"
+        return json_response(200u16, resp)
+    }
+    if rid == 14u32 {
+        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let p: Principal = authenticate(mut c, req, true, configured)?
+        let id: str = req.param(0u64) ?? ""
+        let body: std.json.Value = parse_body(req)?
+        if !body.is_object() { fail problem(400u16, "Invalid request") }
+        let expected: str = value_str(body, "expectedRevision") ?? fail problem(400u16, "Invalid request")
+        let res: PublishResult = archive_skill(mut c, p, id, expected)?
+        let resp: str = "{\"id\":${json_str(res.id)},\"revision\":${json_str(res.revision)},\"checksum\":${json_str(res.checksum)}}"
+        return json_response(200u16, resp)
+    }
+    if rid == 15u32 {
+        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let p: Principal = authenticate(mut c, req, true, configured)?
+        let id: str = req.param(0u64) ?? ""
+        let body: std.json.Value = parse_body(req)?
+        if !body.is_object() { fail problem(400u16, "Invalid request") }
+        let revision: str = value_str(body, "revision") ?? fail problem(400u16, "Invalid request")
+        let expected: str = value_str(body, "expectedRevision") ?? fail problem(400u16, "Invalid request")
+        let res: PublishResult = restore_skill(mut c, p, id, revision, expected)?
+        let resp: str = "{\"id\":${json_str(res.id)},\"revision\":${json_str(res.revision)},\"checksum\":${json_str(res.checksum)}}"
+        return json_response(200u16, resp)
+    }
+    if rid == 16u32 {
+        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let p: Principal = authenticate(mut c, req, true, configured)?
+        let id: str = req.param(0u64) ?? ""
+        let body: std.json.Value = parse_body(req)?
+        if !body.is_object() { fail problem(400u16, "Invalid request") }
+        let title: str = value_str(body, "title") ?? fail problem(400u16, "Invalid request")
+        let description: str = value_str(body, "description") ?? fail problem(400u16, "Invalid request")
+        let expected: Option<str> = parse_expected_revision(body, true)?
+        let members: Vec<str> = []
+        let mv: view std.json.Value = match body.get_view("members") { .Some(x) => x, .None => fail problem(400u16, "Invalid request") }
+        if !mv.is_array() || mv.len() > 200u64 { fail problem(400u16, "Invalid request") }
+        for i in 0..mv.len() {
+            let item: view std.json.Value = match mv.at_view(i) { .Some(x) => x, .None => fail problem(400u16, "Invalid request") }
+            let s: str = match item.as_str() { .Some(x) => x.clone(), .None => fail problem(400u16, "Invalid request") }
+            members.push(s)
+        }
+        let res: PublishResult = save_bundle(mut c, p, id, title, description, members, expected)?
+        let resp: str = "{\"id\":${json_str(res.id)},\"revision\":${json_str(res.revision)},\"checksum\":${json_str(res.checksum)}}"
+        return json_response(200u16, resp)
+    }
+    if rid == 19u32 {
+        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let p: Principal = authenticate(mut c, req, true, configured)?
+        if p.role != "admin" { fail problem(403u16, "Administrator access required") }
+        return json_response(200u16, profiles_list(mut c)?)
+    }
+    if rid == 20u32 {
+        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let p: Principal = authenticate(mut c, req, true, configured)?
+        let body: std.json.Value = parse_body(req)?
+        return json_response(200u16, save_profile(mut c, p, body, .None, .None)?)
+    }
+    if rid == 21u32 {
+        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let p: Principal = authenticate(mut c, req, true, configured)?
+        let id: str = req.param(0u64) ?? ""
+        let body: std.json.Value = parse_body(req)?
+        if !body.is_object() { fail problem(400u16, "Invalid request") }
+        let version: str = value_str(body, "version") ?? fail problem(400u16, "Invalid request")
+        return json_response(200u16, save_profile(mut c, p, body, .Some(id), .Some(version))?)
+    }
+    if rid == 22u32 {
+        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let p: Principal = authenticate(mut c, req, true, configured)?
+        let id: str = req.param(0u64) ?? ""
+        return json_response(200u16, delete_profile(mut c, p, id)?)
+    }
+    if rid == 23u32 {
+        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let p: Principal = authenticate(mut c, req, true, configured)?
+        if p.role != "admin" { fail problem(403u16, "Administrator access required") }
+        return json_response(200u16, clients_list(mut c)?)
+    }
+    if rid == 24u32 {
+        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let p: Principal = authenticate(mut c, req, true, configured)?
+        let body: std.json.Value = parse_body(req)?
+        return json_response(200u16, create_client(mut c, p, body)?)
+    }
+    if rid == 25u32 {
+        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let p: Principal = authenticate(mut c, req, true, configured)?
+        let id: str = req.param(0u64) ?? ""
+        let body: std.json.Value = parse_body(req)?
+        return json_response(200u16, patch_client(mut c, p, id, body)?)
+    }
+    if rid == 26u32 {
+        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let p: Principal = authenticate(mut c, req, true, configured)?
+        let id: str = req.param(0u64) ?? ""
+        let body: std.json.Value = parse_body(req)?
+        if !body.is_object() { fail problem(400u16, "Invalid request") }
+        let files: Vec<SkillFile> = match body.get_view("files") { .Some(fv) => parse_files_value(fv)?, .None => fail problem(400u16, "Invalid request") }
+        let expected: str = value_str(body, "expectedRevision") ?? fail problem(400u16, "Invalid request")
+        let message: str = value_str(body, "message") ?? fail problem(400u16, "Invalid request")
+        if message.trim().len() == 0u64 || message.len() > 200u64 { fail problem(400u16, "Invalid request") }
+        return json_response(200u16, propose_skill(mut c, p, id, files, expected, message)?)
+    }
+    if rid == 27u32 {
+        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let p: Principal = authenticate(mut c, req, true, configured)?
+        return json_response(200u16, list_proposals(mut c, p)?)
+    }
+    if rid == 28u32 {
+        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let p: Principal = authenticate(mut c, req, true, configured)?
+        let id: str = req.param(0u64) ?? ""
+        return json_response(200u16, proposal_detail(mut c, p, id)?)
+    }
+    if rid == 29u32 {
+        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let p: Principal = authenticate(mut c, req, true, configured)?
+        let id: str = req.param(0u64) ?? ""
+        let body: std.json.Value = parse_body(req)?
+        if !body.is_object() { fail problem(400u16, "Invalid request") }
+        let decision: str = value_str(body, "decision") ?? fail problem(400u16, "Invalid request")
+        if decision != "approve" && decision != "reject" { fail problem(400u16, "Invalid request") }
+        return json_response(200u16, review_proposal(mut c, p, id, decision)?)
+    }
+    if rid == 30u32 {
+        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let p: Principal = authenticate(mut c, req, true, configured)?
+        return json_response(200u16, events_list(mut c, p, req)?)
+    }
+    if rid == 31u32 {
+        if req.header("origin") is .Some(origin) {
+            if !is_allowed_origin(origin) { fail problem(403u16, "Origin not allowed") }
+        }
+        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let p: Principal = authenticate(mut c, req, false, configured)?
+        let reply: McpReply = handle_mcp(mut c, p, req)?
+        if reply.status == 202u16 { return http.Response.empty(reply.status) }
+        return json_response(reply.status, reply.body)
+    }
+    if rid == 32u32 || rid == 33u32 {
+        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let _p: Principal = authenticate(mut c, req, false, configured)?
+        return json_response(405u16, "{\"error\":\"Use POST for stateless MCP\"}")
+    }
+    if rid == 6u32 || rid == 17u32 || (rid >= 40u32 && rid <= 50u32) {
+        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let _p: Principal = authenticate(mut c, req, true, configured)?
+        fail problem(501u16, "This endpoint is not ported to the Blood server yet")
+    }
+    problem_response(404u16, "Not found")
+}
+
+fn handle_login(req: http.Request, mut c: pg.Conn, login_window: std.sync.Atomic<u64>, login_count: std.sync.Atomic<u64>) -> http.Response needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env } fails { ApiErr } {
+    let body: std.json.Value = parse_body(req)?
+    if !body.is_object() { fail problem(400u16, "Invalid request") }
+    let key: str = match value_str(body, "key") {
+        .Some(k) => k,
+        .None => fail problem(400u16, "Invalid request"),
+    }
+    if key.len() == 0u64 || key.len() > 512u64 { fail problem(400u16, "Invalid request") }
+    let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+    let now_ms: u64 = std.sys.Clock.now() / 1_000_000u64
+    let start: u64 = std.sync.Atomic.load(login_window, std.sync.Ordering.Acquire)
+    if now_ms - start > 60000u64 {
+        let _ = login_window.compare_exchange(start, now_ms, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+        std.sync.Atomic.store(login_count, 0u64, std.sync.Ordering.Release)
+    }
+    let count: u64 = std.sync.Atomic.load(login_count, std.sync.Ordering.Acquire)
+    if count >= 10u64 { fail problem(429u16, "Too many attempts. Try again in a minute.") }
+    let ok: bool = configured.len() >= 32u64 && sha256_str(key) == sha256_str(configured)
+    if !ok {
+        let _ = login_count.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        fail problem(401u16, "Invalid access key")
+    }
+    let secret: str = random_token()?
+    let hash: str = sha256_str(secret)
+    let _ = db_exec(mut c, "DELETE FROM sessions WHERE expires_at < now()", [])?
+    let _ = db_exec(mut c, "INSERT INTO sessions(hash, expires_at) VALUES ($1, now() + interval '1 day')", [p_text(hash)])?
+    let origin: str = std.sys.Env.var("SKILLBOX_ORIGIN") ?? "http://127.0.0.1:4791"
+    let secure_cookie: bool = origin.starts_with("https:")
+    let cookie: str = if secure_cookie {
+        "skillbox_session=${secret}; Path=/; Max-Age=86400; HttpOnly; Secure; SameSite=Strict"
+    } else {
+        "skillbox_session=${secret}; Path=/; Max-Age=86400; HttpOnly; SameSite=Strict"
+    }
+    return json_response(200u16, "{\"ok\":true}").with_added_header("Set-Cookie", cookie)
+}
+
+fn handle_logout(req: http.Request, mut c: pg.Conn) -> http.Response needs { std.sys.Net, std.sys.Poll } fails { ApiErr } {
+    if cookie_value(req, "skillbox_session") is .Some(secret) {
+        let hash: str = sha256_str(secret)
+        let _ = db_exec(mut c, "DELETE FROM sessions WHERE hash = $1", [p_text(hash)])?
+    }
+    json_response(200u16, "{\"ok\":true}").with_added_header("Set-Cookie", "skillbox_session=; Path=/; Max-Age=0")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, SkillboxApp } {
+        let port_str: str = std.sys.Env.var("PORT") ?? "4791"
+        let port: u16 = try { std.num.parse_u64(port_str)?.to_u16() } catch { _ => 4791u16 }
+        try {
+            http.serve_with(port, http.ServeOptions { config: http.Config { max_body: 12_000_000u64 } }, |_ms: u64| -> http.TickAction { http.TickAction.Continue })?
+        } catch {
+            _ => return 1u8
+        }
+        0u8
+    }
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+

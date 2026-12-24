@@ -1,0 +1,221 @@
+namespace skillbox_server
+
+@derive(Copy)
+pub struct Permissions {
+    pub create: bool,
+    pub update: bool,
+    pub delete: bool,
+    pub propose: bool,
+}
+
+pub struct Principal {
+    pub id: str,
+    pub name: str,
+    pub role: str,
+    pub all_skills: bool,
+    pub skill_ids: Vec<str>,
+    pub profile_id: Option<str>,
+    pub permissions: Option<Permissions>,
+    pub ctx_source: str,
+    pub ctx_harness: Option<str>,
+    pub ctx_model: Option<str>,
+}
+
+pub fn admin_principal(move source: str, move harness: Option<str>, move model: Option<str>) -> Principal {
+    Principal {
+        id: "admin".clone(),
+        name: "Administrator".clone(),
+        role: "admin".clone(),
+        all_skills: true,
+        skill_ids: [],
+        profile_id: .None,
+        permissions: .None,
+        ctx_source: source,
+        ctx_harness: harness,
+        ctx_model: model,
+    }
+}
+
+pub fn principal_is_admin(p: Principal) -> bool {
+    p.role == "admin"
+}
+
+pub fn principal_permits(p: Principal, cap: str) -> bool {
+    if p.role == "admin" { return true }
+    if p.permissions is .Some(perms) {
+        if cap == "create" { return perms.create }
+        if cap == "update" { return perms.update }
+        if cap == "delete" { return perms.delete }
+        if cap == "propose" { return perms.propose }
+        return false
+    }
+    p.role == "writer" && (cap == "create" || cap == "update")
+}
+
+pub fn context_json(p: Principal) -> str {
+    context_json_extra(p, "")
+}
+
+pub fn context_json_extra(p: Principal, extra: str) -> str {
+    let out: str = "{\"source\":"
+    out.push(json_str(p.ctx_source))
+    if p.ctx_harness is .Some(h) {
+        out.push(",\"harness\":")
+        out.push(json_str(h))
+    }
+    if p.ctx_model is .Some(m) {
+        out.push(",\"model\":")
+        out.push(json_str(m))
+    }
+    out.push(extra)
+    out.push("}")
+    out
+}
+
+pub fn header_trimmed(req: http.Request, name: str) -> Option<str> {
+    if req.header(name) is .Some(v) {
+        let t: str = v.trim()
+        if t.len() == 0u64 { return .None }
+        return .Some(t)
+    }
+    .None
+}
+
+pub fn request_context(req: http.Request, default_harness: Option<str>) -> (str, Option<str>, Option<str>) {
+    let path_raw: [u8] = req.path()
+    let path: str = try { std.bytes.to_str(path_raw)? } catch { _ => "" }
+    let source: str = if path == "/mcp" {
+        "mcp"
+    } else if req.header("x-skillbox-source") is .Some(v) && v == "cli" {
+        "cli"
+    } else {
+        "api"
+    }
+    let harness: Option<str> = if req.header("x-skillbox-harness") is .Some(v) && v.len() > 0u64 {
+        .Some(v[0..std.num.min(v.len(), 160u64)].clone())
+    } else {
+        default_harness
+    }
+    let model: Option<str> = if req.header("x-skillbox-model") is .Some(v) && v.len() > 0u64 {
+        .Some(v[0..std.num.min(v.len(), 160u64)].clone())
+    } else {
+        .None
+    }
+    (source, harness, model)
+}
+
+fn bearer_token(req: http.Request) -> Option<str> {
+    if req.header("authorization") is .Some(raw) {
+        let s: str = raw.trim()
+        if s.len() > 7u64 {
+            let prefix: str = s[0..7]
+            if prefix == "Bearer " || prefix == "bearer " {
+                let tok: str = s[7..s.len()]
+                if tok.len() >= 1u64 && tok.len() <= 512u64 { return .Some(tok.clone()) }
+            }
+        }
+    }
+    .None
+}
+
+fn is_admin_token(tok: str, configured: str) -> bool {
+    if configured.len() < 32u64 { return false }
+    sha256_str(tok) == sha256_str(configured)
+}
+
+pub fn cookie_value(req: http.Request, name: str) -> Option<str> {
+    if req.header("cookie") is .Some(raw) {
+        let parts: Vec<str> = raw.split(";")
+        for part in parts {
+            let t: str = part.trim()
+            let want: str = "${name}="
+            if t.starts_with(want) {
+                return .Some(t[want.len()..t.len()].clone())
+            }
+        }
+    }
+    .None
+}
+
+fn parse_permissions(raw: str) -> Permissions {
+    let perms: Permissions = Permissions { create: false, update: false, delete: false, propose: false }
+    let parsed: Result<std.json.Value, std.json.Bad> = try { .Ok(std.json.Value.parse(raw)?) } catch { e => .Err(e) }
+    if parsed is .Ok(v) && v.is_object() {
+        let create: bool = if v.get_view("create") is .Some(x) && x.as_bool() is .Some(b) { b } else { false }
+        let update: bool = if v.get_view("update") is .Some(x) && x.as_bool() is .Some(b) { b } else { false }
+        let del: bool = if v.get_view("delete") is .Some(x) && x.as_bool() is .Some(b) { b } else { false }
+        let propose: bool = if v.get_view("propose") is .Some(x) && x.as_bool() is .Some(b) { b } else { false }
+        return Permissions { create, update, delete: del, propose }
+    }
+    perms
+}
+
+pub fn parse_string_array(raw: str, limit: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let parsed: Result<std.json.Value, std.json.Bad> = try { .Ok(std.json.Value.parse(raw)?) } catch { e => .Err(e) }
+    if parsed is .Ok(v) && v.is_array() {
+        let n: u64 = v.len()
+        for i in 0..n {
+            if i >= limit { break }
+            if v.at_view(i) is .Some(item) && item.as_str() is .Some(s) {
+                out.push(s.clone())
+            }
+        }
+    }
+    out
+}
+
+pub fn authenticate(mut c: pg.Conn, req: http.Request, allow_session: bool, admin_token: str) -> Principal needs { std.sys.Net, std.sys.Poll } fails { ApiErr } {
+    if bearer_token(req) is .Some(tok) {
+        if is_admin_token(tok, admin_token) {
+            let (source, harness, model) = request_context(req, .None)
+            return admin_principal(move source, move harness, move model)
+        }
+        let hash: str = sha256_str(tok)
+        let r: pg.QueryResult = db_query(mut c,
+            "SELECT c.id, c.name, p.id AS profile_id, p.permissions, p.all_skills, p.skill_ids, p.default_harness FROM clients c JOIN profiles p ON p.id = c.profile_id WHERE c.token_hash = $1 AND c.active = true",
+            [p_text(hash)])?
+        if r.rows.len() > 0u64 {
+            let perms: Permissions = parse_permissions(rt_text(r, 0u64, 3u64))
+            let default_harness: Option<str> = rt_opt_text(r, 0u64, 6u64)
+            let (source, harness, model) = request_context(req, default_harness)
+            let role: str = if perms.create || perms.update { "writer" } else { "reader" }
+            return Principal {
+                id: rt_text(r, 0u64, 0u64),
+                name: rt_text(r, 0u64, 1u64),
+                role: role.clone(),
+                all_skills: rt_bool(r, 0u64, 4u64),
+                skill_ids: parse_string_array(rt_text(r, 0u64, 5u64), 1000u64),
+                profile_id: rt_opt_text(r, 0u64, 2u64),
+                permissions: .Some(perms),
+                ctx_source: source,
+                ctx_harness: harness,
+                ctx_model: model,
+            }
+        }
+    }
+    if allow_session {
+        if cookie_value(req, "skillbox_session") is .Some(secret) {
+            let hash: str = sha256_str(secret)
+            let r: pg.QueryResult = db_query(mut c,
+                "SELECT hash FROM sessions WHERE hash = $1 AND expires_at > now()",
+                [p_text(hash)])?
+            if r.rows.len() > 0u64 {
+                return admin_principal(move "web", .Some("Skillbox UI"), .None)
+            }
+        }
+    }
+    fail problem(401u16, "Authentication required")
+}
+
+
+
+
+
+
+
+
+
+
+
+

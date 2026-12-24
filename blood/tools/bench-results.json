@@ -1,0 +1,185 @@
+{
+  "timestamp": "2026-12-24T19:28:51Z",
+  "host": {
+    "nproc": 8,
+    "loadavg": [
+      20.3662109375,
+      25.990234375,
+      28.43359375
+    ]
+  },
+  "requests_per_round": 1200,
+  "workers": 16,
+  "idle": {
+    "bun": {
+      "pid": 4110283,
+      "rss_kb": 107164,
+      "pss_kb": 104664,
+      "hwm_kb": 111740,
+      "cpu_ticks": 97
+    },
+    "blood": {
+      "pid": 4110285,
+      "rss_kb": 4264,
+      "pss_kb": 3028,
+      "hwm_kb": 4264,
+      "cpu_ticks": 1
+    }
+  },
+  "startup": {
+    "bun_ms": [
+      641.3,
+      532.8,
+      586.9
+    ],
+    "blood_ms": [
+      21.0,
+      24.1,
+      24.8
+    ]
+  },
+  "disk_kb": {
+    "bun_runtime_binary": 104877.9,
+    "skillbox_node_modules": 201341.4,
+    "blood_binary": 2690.5,
+    "dist_static_both": 880.9
+  },
+  "binaries": {
+    "bun_version": "1.4.5",
+    "blood_binary_sha256": "38aeaa38de304b9ec3eeb44d69372e4ea1a5a271df22568ce4a45e3b02365754"
+  },
+  "rounds": [
+    {
+      "label": "bun",
+      "requests": 1200,
+      "workers": 16,
+      "wall_s": 6.644,
+      "ok": 1200,
+      "errors": 0,
+      "rps": 180.6,
+      "p50_ms": 82.42,
+      "p95_ms": 146.12,
+      "p99_ms": 195.1,
+      "avg_ms": 88.15,
+      "bytes": 6835650,
+      "server_cpu_s": 4.45,
+      "server_cpu_ms_per_req": 3.708,
+      "peak_pss_kb": 141605,
+      "peak_rss_kb": 158900,
+      "end_rss_kb": 158112,
+      "end_pss_kb": 155593,
+      "end_hwm_kb": 157948,
+      "round": 1
+    },
+    {
+      "label": "blood",
+      "requests": 1200,
+      "workers": 16,
+      "wall_s": 9.038,
+      "ok": 1200,
+      "errors": 0,
+      "rps": 132.8,
+      "p50_ms": 113.46,
+      "p95_ms": 202.81,
+      "p99_ms": 256.81,
+      "avg_ms": 119.82,
+      "bytes": 6919050,
+      "server_cpu_s": 0.37,
+      "server_cpu_ms_per_req": 0.308,
+      "peak_pss_kb": 3065,
+      "peak_rss_kb": 4300,
+      "end_rss_kb": 4300,
+      "end_pss_kb": 3064,
+      "end_hwm_kb": 4300,
+      "round": 1
+    },
+    {
+      "label": "blood",
+      "requests": 1200,
+      "workers": 16,
+      "wall_s": 9.307,
+      "ok": 1200,
+      "errors": 0,
+      "rps": 128.9,
+      "p50_ms": 115.97,
+      "p95_ms": 218.08,
+      "p99_ms": 254.83,
+      "avg_ms": 123.12,
+      "bytes": 6919050,
+      "server_cpu_s": 0.39,
+      "server_cpu_ms_per_req": 0.325,
+      "peak_pss_kb": 3064,
+      "peak_rss_kb": 4300,
+      "end_rss_kb": 4300,
+      "end_pss_kb": 3064,
+      "end_hwm_kb": 4300,
+      "round": 2
+    },
+    {
+      "label": "bun",
+      "requests": 1200,
+      "workers": 16,
+      "wall_s": 5.762,
+      "ok": 1200,
+      "errors": 0,
+      "rps": 208.3,
+      "p50_ms": 73.22,
+      "p95_ms": 120.23,
+      "p99_ms": 146.75,
+      "avg_ms": 76.55,
+      "bytes": 6835650,
+      "server_cpu_s": 3.36,
+      "server_cpu_ms_per_req": 2.8,
+      "peak_pss_kb": 152955,
+      "peak_rss_kb": 169724,
+      "end_rss_kb": 168840,
+      "end_pss_kb": 166277,
+      "end_hwm_kb": 169080,
+      "round": 2
+    },
+    {
+      "label": "bun",
+      "requests": 1200,
+      "workers": 16,
+      "wall_s": 5.981,
+      "ok": 1200,
+      "errors": 0,
+      "rps": 200.6,
+      "p50_ms": 75.58,
+      "p95_ms": 127.29,
+      "p99_ms": 144.46,
+      "avg_ms": 79.46,
+      "bytes": 6835650,
+      "server_cpu_s": 3.27,
+      "server_cpu_ms_per_req": 2.725,
+      "peak_pss_kb": 161189,
+      "peak_rss_kb": 173180,
+      "end_rss_kb": 166040,
+      "end_pss_kb": 163476,
+      "end_hwm_kb": 172468,
+      "round": 3
+    },
+    {
+      "label": "blood",
+      "requests": 1200,
+      "workers": 16,
+      "wall_s": 8.965,
+      "ok": 1200,
+      "errors": 0,
+      "rps": 133.9,
+      "p50_ms": 110.84,
+      "p95_ms": 208.74,
+      "p99_ms": 243.06,
+      "avg_ms": 118.63,
+      "bytes": 6919050,
+      "server_cpu_s": 0.42,
+      "server_cpu_ms_per_req": 0.35,
+      "peak_pss_kb": 3065,
+      "peak_rss_kb": 4300,
+      "end_rss_kb": 4300,
+      "end_pss_kb": 3064,
+      "end_hwm_kb": 4300,
+      "round": 3
+    }
+  ]
+}

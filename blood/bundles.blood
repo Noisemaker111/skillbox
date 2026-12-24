@@ -1,0 +1,85 @@
+namespace skillbox_server
+
+pub struct BundleNode {
+    pub id: str,
+    pub kind: str,
+    pub members: Vec<str>,
+    pub archived: bool,
+    pub disabled: bool,
+}
+
+fn visit_bundle(nodes: Vec<BundleNode>, id: str, path: Vec<str>, strict: bool, mut seen: Vec<str>, mut active: Vec<str>, mut result: Vec<str>) -> Result<(), str> {
+    for a in active {
+        if a == id {
+            if strict {
+                let msg: str = "Bundle cycle: "
+                for p in path { msg.push(p); msg.push(" → ") }
+                msg.push(id)
+                return .Err(msg)
+            }
+            return .Ok(())
+        }
+    }
+    for s in seen {
+        if s == id { return .Ok(()) }
+    }
+    let found: Option<BundleNode> = .None
+    for n in nodes { if n.id == id { found = .Some(n.clone()) } }
+    if found is .None {
+        if strict { return .Err("Bundle member is missing or archived: ${id}") }
+        return .Ok(())
+    }
+    let node: BundleNode = match found { .Some(n) => n, .None => return .Ok(()) }
+    if path.len() > 0u64 && node.archived {
+        if strict { return .Err("Bundle member is missing or archived: ${id}") }
+        return .Ok(())
+    }
+    if node.disabled && !strict { return .Ok(()) }
+    if path.len() > 64u64 { return .Err("Bundle nesting exceeds 64 levels") }
+    seen.push(id.clone())
+    active.push(id.clone())
+    result.push(id.clone())
+    if node.kind == "bundle" {
+        for child in node.members {
+            let next_path: Vec<str> = []
+            for p in path { next_path.push(p.clone()) }
+            next_path.push(id.clone())
+            match visit_bundle(nodes, child, next_path, strict, mut seen, mut active, mut result) {
+                .Ok(_) => {}
+                .Err(e) => return .Err(e),
+            }
+        }
+    }
+    let i: u64 = 0u64
+    while i < active.len() {
+        if active[i] == id { let _ = try { active.take(i)? } catch { _ => "" }; break }
+        i += 1u64
+    }
+    .Ok(())
+}
+
+pub fn expand_bundles(nodes: Vec<BundleNode>, roots: Vec<str>, strict: bool) -> Result<Vec<str>, str> {
+    let seen: Vec<str> = []
+    let active: Vec<str> = []
+    let result: Vec<str> = []
+    for root in roots {
+        let empty_path: Vec<str> = []
+        match visit_bundle(nodes, root, empty_path, strict, mut seen, mut active, mut result) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e),
+        }
+    }
+    .Ok(result)
+}
+
+pub fn vec_contains(xs: Vec<str>, value: str) -> bool {
+    for x in xs { if x == value { return true } }
+    false
+}
+
+
+
+
+
+
+

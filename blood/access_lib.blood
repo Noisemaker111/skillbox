@@ -1,0 +1,316 @@
+namespace skillbox_server
+
+fn require_str(v: view std.json.Value, key: str) -> str fails { ApiErr } {
+    if v.get_view(key) is .Some(x) {
+        if x.as_str() is .Some(s) { return s.clone() }
+    }
+    fail problem(400u16, "Invalid request")
+}
+
+fn require_bool(v: view std.json.Value, key: str) -> bool fails { ApiErr } {
+    if v.get_view(key) is .Some(x) {
+        if x.as_bool() is .Some(b) { return b }
+    }
+    fail problem(400u16, "Invalid request")
+}
+
+fn valid_trimmed(s: str, min: u64, max: u64) -> bool {
+    let t: str = s.trim()
+    t.len() >= min && t.len() <= max
+}
+
+pub fn profiles_list(mut c: pg.Conn) -> str needs { std.sys.Net, std.sys.Poll } fails { ApiErr } {
+    let r: pg.QueryResult = db_query(mut c, "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (SELECT id, name, all_skills AS \"allSkills\", skill_ids AS \"skillIds\", permissions, default_harness AS \"defaultHarness\", version FROM profiles ORDER BY name) t", [])?
+    rt_text(r, 0u64, 0u64)
+}
+
+fn profile_row_json(mut c: pg.Conn, id: str) -> str needs { std.sys.Net, std.sys.Poll } fails { ApiErr } {
+    let r: pg.QueryResult = db_query(mut c, "SELECT row_to_json(t)::text FROM (SELECT id, name, all_skills AS \"allSkills\", skill_ids AS \"skillIds\", permissions, default_harness AS \"defaultHarness\", version FROM profiles WHERE id = $1) t", [p_text(id)])?
+    if r.rows.len() == 0u64 { return "{}" }
+    rt_text(r, 0u64, 0u64)
+}
+
+pub struct ProfileInput {
+    pub name: str,
+    pub all_skills: bool,
+    pub skill_ids: Vec<str>,
+    pub create: bool,
+    pub update: bool,
+    pub delete: bool,
+    pub propose: bool,
+    pub default_harness: Option<str>,
+}
+
+fn parse_profile_input(v: view std.json.Value) -> ProfileInput fails { ApiErr } {
+    if !v.is_object() { fail problem(400u16, "Invalid request") }
+    let name: str = require_str(v, "name")?
+    if !valid_trimmed(name, 1u64, 80u64) { fail problem(400u16, "Invalid request") }
+    let all_skills: bool = require_bool(v, "allSkills")?
+    let skill_ids: Vec<str> = []
+    let sv: view std.json.Value = match v.get_view("skillIds") { .Some(x) => x, .None => fail problem(400u16, "Invalid request") }
+    if !sv.is_array() || sv.len() > 1000u64 { fail problem(400u16, "Invalid request") }
+    for i in 0..sv.len() {
+        let item: view std.json.Value = match sv.at_view(i) { .Some(x) => x, .None => fail problem(400u16, "Invalid request") }
+        let s: str = match item.as_str() { .Some(x) => x.clone(), .None => fail problem(400u16, "Invalid request") }
+        if !is_valid_id(s) { fail problem(400u16, "Invalid request") }
+        skill_ids.push(s)
+    }
+    let pv: view std.json.Value = match v.get_view("permissions") { .Some(x) => x, .None => fail problem(400u16, "Invalid request") }
+    if !pv.is_object() { fail problem(400u16, "Invalid request") }
+    let create: bool = require_bool(pv, "create")?
+    let update: bool = require_bool(pv, "update")?
+    let delete: bool = require_bool(pv, "delete")?
+    let propose: bool = require_bool(pv, "propose")?
+    let default_harness: Option<str> = .None
+    if v.get_view("defaultHarness") is .Some(hv) && !hv.is_null() {
+        if hv.as_str() is .Some(s) {
+            let t: str = s.trim()
+            if t.len() > 160u64 { fail problem(400u16, "Invalid request") }
+            if t.len() > 0u64 { default_harness = .Some(t.clone()) }
+        } else {
+            fail problem(400u16, "Invalid request")
+        }
+    }
+    ProfileInput { name: name.trim(), all_skills, skill_ids, create, update, delete, propose, default_harness }
+}
+
+pub fn save_profile(mut c: pg.Conn, p: Principal, body: std.json.Value, id_opt: Option<str>, version: Option<str>) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { ApiErr } {
+    if p.role != "admin" { fail problem(403u16, "Administrator access required") }
+    let input: ProfileInput = parse_profile_input(body)?
+    // Dedupe skill IDs preserving order.
+    let uniq: Vec<str> = []
+    for s in input.skill_ids { if !vec_contains(uniq, s) { uniq.push(s.clone()) } }
+    let id: str = match id_opt { .Some(x) => x, .None => uuid_v4()? }
+    let perms_json: str = "{\"create\":${json_bool(input.create)},\"update\":${json_bool(input.update)},\"delete\":${json_bool(input.delete)},\"propose\":${json_bool(input.propose)}}"
+    let _ = db_simple(mut c, "BEGIN")?
+    let _ = db_query(mut c, "SELECT pg_advisory_xact_lock(hashtext('skillbox-profile-names'))", [])?
+    let col: pg.QueryResult = db_query(mut c,
+        "SELECT id FROM profiles WHERE lower(trim(name)) = lower($1) AND id <> $2",
+        [p_text(input.name.clone()), p_text(id.clone())])?
+    if col.rows.len() > 0u64 { fail problem(409u16, "A profile with this name already exists") }
+    let harness_param: pg.Param = match input.default_harness { .Some(h) => p_text(h), .None => p_null() }
+    if version is .Some(ver) {
+        let affected: i64 = db_exec(mut c,
+            "UPDATE profiles SET name=$1, all_skills=$2, skill_ids=$3::jsonb, permissions=$4::jsonb, default_harness=$5, version=gen_random_uuid()::text WHERE id=$6 AND version=$7",
+            [p_text(input.name.clone()), if input.all_skills { p_text("true") } else { p_text("false") }, p_text(str_list_json(uniq)), p_text(perms_json), harness_param, p_text(id.clone()), p_text(ver)])?
+        if affected == 0i64 { fail problem(409u16, "Profile changed. Reload before saving.") }
+    } else {
+        let _ = db_exec(mut c,
+            "INSERT INTO profiles(id, name, all_skills, skill_ids, permissions, default_harness) VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, $6)",
+            [p_text(id.clone()), p_text(input.name.clone()), if input.all_skills { p_text("true") } else { p_text("false") }, p_text(str_list_json(uniq)), p_text(perms_json), harness_param])?
+    }
+    let _ = db_simple(mut c, "COMMIT")?
+    profile_row_json(mut c, id)?
+}
+
+pub fn delete_profile(mut c: pg.Conn, p: Principal, id: str) -> str needs { std.sys.Net, std.sys.Poll } fails { ApiErr } {
+    if p.role != "admin" { fail problem(403u16, "Administrator access required") }
+    let _ = db_simple(mut c, "BEGIN")?
+    let _ = db_query(mut c, "SELECT id FROM profiles WHERE id = $1 FOR UPDATE", [p_text(id.clone())])?
+    let cl: pg.QueryResult = db_query(mut c, "SELECT id FROM clients WHERE profile_id = $1", [p_text(id.clone())])?
+    if cl.rows.len() > 0u64 { fail problem(409u16, "Reassign this profile’s clients before deleting it") }
+    let _ = db_exec(mut c, "DELETE FROM profiles WHERE id = $1", [p_text(id)])?
+    let _ = db_simple(mut c, "COMMIT")?
+    "{\"ok\":true}"
+}
+
+pub fn clients_list(mut c: pg.Conn) -> str needs { std.sys.Net, std.sys.Poll } fails { ApiErr } {
+    let r: pg.QueryResult = db_query(mut c,
+        "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (SELECT id, name, profile_id AS \"profileId\", active, created_at::text AS \"createdAt\", (SELECT max(events.created_at)::text FROM events WHERE events.client_id = clients.id) AS \"lastSeen\" FROM clients ORDER BY name) t", [])?
+    rt_text(r, 0u64, 0u64)
+}
+
+pub fn create_client(mut c: pg.Conn, p: Principal, body: std.json.Value) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { ApiErr } {
+    if p.role != "admin" { fail problem(403u16, "Administrator access required") }
+    if !body.is_object() { fail problem(400u16, "Invalid request") }
+    let name: str = require_str(body, "name")?
+    let profile_id: str = require_str(body, "profileId")?
+    if !valid_trimmed(name, 1u64, 80u64) || profile_id.len() == 0u64 { fail problem(400u16, "Invalid request") }
+    let pr: pg.QueryResult = db_query(mut c, "SELECT id FROM profiles WHERE id = $1", [p_text(profile_id.clone())])?
+    if pr.rows.len() == 0u64 { fail problem(404u16, "Profile not found") }
+    let trimmed: str = name.trim()
+    let secret: str = random_token()?
+    let cid: str = uuid_v4()?
+    let _ = db_simple(mut c, "BEGIN")?
+    let _ = db_query(mut c, "SELECT pg_advisory_xact_lock(hashtext('skillbox-client-names'))", [])?
+    let ex: pg.QueryResult = db_query(mut c,
+        "SELECT id FROM clients WHERE lower(trim(name)) = lower($1) AND active = true",
+        [p_text(trimmed.clone())])?
+    if ex.rows.len() > 0u64 { fail problem(409u16, "An active client already has this name. Use its existing key or give this connection a distinct name.") }
+    let _ = db_exec(mut c,
+        "INSERT INTO clients(id, name, profile_id, role, all_skills, skill_ids, token_hash) VALUES ($1, $2, $3, 'reader', false, '[]'::jsonb, $4)",
+        [p_text(cid.clone()), p_text(trimmed.clone()), p_text(profile_id), p_text(sha256_str(secret.clone()))])?
+    let _ = db_simple(mut c, "COMMIT")?
+    "{\"id\":${json_str(cid)},\"token\":${json_str(secret)}}"
+}
+
+pub fn patch_client(mut c: pg.Conn, p: Principal, id: str, body: std.json.Value) -> str needs { std.sys.Net, std.sys.Poll } fails { ApiErr } {
+    if p.role != "admin" { fail problem(403u16, "Administrator access required") }
+    if !body.is_object() { fail problem(400u16, "Invalid request") }
+    let new_active: Option<bool> = if body.get_view("active") is .Some(x) { .Some(match x.as_bool() { .Some(b) => b, .None => fail problem(400u16, "Invalid request") }) } else { .None }
+    let new_profile: Option<str> = if body.get_view("profileId") is .Some(x) { .Some(match x.as_str() { .Some(s) => s.clone(), .None => fail problem(400u16, "Invalid request") }) } else { .None }
+    let new_name: Option<str> = if body.get_view("name") is .Some(x) { .Some(match x.as_str() { .Some(s) => s.clone(), .None => fail problem(400u16, "Invalid request") }) } else { .None }
+    if new_name is .Some(n) && !valid_trimmed(n, 1u64, 80u64) { fail problem(400u16, "Invalid request") }
+    if new_profile is .Some(pid) {
+        let pr: pg.QueryResult = db_query(mut c, "SELECT id FROM profiles WHERE id = $1", [p_text(pid)])?
+        if pr.rows.len() == 0u64 { fail problem(404u16, "Profile not found") }
+    }
+    let _ = db_simple(mut c, "BEGIN")?
+    let _ = db_query(mut c, "SELECT pg_advisory_xact_lock(hashtext('skillbox-client-names'))", [])?
+    let cur: pg.QueryResult = db_query(mut c, "SELECT name, active, profile_id FROM clients WHERE id = $1", [p_text(id.clone())])?
+    if cur.rows.len() == 0u64 { fail problem(404u16, "Client not found") }
+    let current_name: str = rt_text(cur, 0u64, 0u64)
+    let current_active: bool = rt_bool(cur, 0u64, 1u64)
+    let current_profile: str = rt_text(cur, 0u64, 2u64)
+    let will_active: bool = match new_active { .Some(a) => a, .None => current_active }
+    let name: str = match new_name { .Some(n) => n.trim(), .None => current_name.clone() }
+    if will_active {
+        let dup: pg.QueryResult = db_query(mut c,
+            "SELECT id FROM clients WHERE lower(trim(name)) = lower($1) AND active = true AND id <> $2",
+            [p_text(name.clone()), p_text(id.clone())])?
+        if dup.rows.len() > 0u64 { fail problem(409u16, "An active client already has this name") }
+    }
+    let _ = db_exec(mut c, "UPDATE clients SET name = $1, active = $2, profile_id = $3 WHERE id = $4",
+        [p_text(name), if will_active { p_text("true") } else { p_text("false") }, p_text(match new_profile { .Some(x) => x, .None => current_profile }), p_text(id.clone())])?
+    let _ = db_simple(mut c, "COMMIT")?
+    "{\"ok\":true}"
+}
+
+pub fn propose_skill(mut c: pg.Conn, p: Principal, id: str, files: Vec<SkillFile>, expected_revision: str, message: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { ApiErr } {
+    if !principal_permits(p, "propose") { fail problem(403u16, "Proposal permission required") }
+    let current: RevisionRow = revision_for(mut c, p.clone(), id.clone(), .None)?
+    if current.id != expected_revision { fail problem(409u16, "Skill changed. Reload before proposing.") }
+    validate_files(files.clone())?
+    let meta: SkillMeta = metadata(id.clone(), files.clone())?
+    let current_meta: Option<std.json.Value> = parse_value(current.metadata_json)
+    if current_meta is .Some(cm) {
+        let same_kind: bool = value_str(cm, "kind") is .Some(k) && k == meta.kind
+        let same_archived: bool = (value_bool(cm, "archived") ?? false) == meta.archived
+        let same_disabled: bool = (value_bool(cm, "disabled") ?? false) == meta.disabled
+        let same_replacement: bool = match (value_str(cm, "replacement"), meta.replacement) {
+            (.None, .None) => true,
+            (.Some(a), .Some(b)) => a == b,
+            _ => false,
+        }
+        let same_members: bool = true
+        let cur_members: Vec<str> = if cm.get_view("members") is .Some(mv) && mv.is_array() {
+            let tmp: Vec<str> = []
+            for i in 0..mv.len() {
+                if mv.at_view(i) is .Some(x) && x.as_str() is .Some(s) { tmp.push(s.clone()) }
+            }
+            tmp
+        } else { [] }
+        if cur_members.len() != meta.members.len() { same_members = false } else {
+            for i in 0..cur_members.len() { if cur_members[i] != meta.members[i] { same_members = false } }
+        }
+        if !same_kind || !same_archived || !same_disabled || !same_replacement || !same_members {
+            fail problem(403u16, "Proposals can change skill content, not access or lifecycle settings")
+        }
+    }
+    let pid: str = uuid_v4()?
+    let _ = db_exec(mut c,
+        "INSERT INTO proposals(id, skill_id, client_id, client_name, expected_revision, files, message) VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7)",
+        [p_text(pid.clone()), p_text(id.clone()), p_text(p.id.clone()), p_text(p.name.clone()), p_text(expected_revision.clone()), p_text(files_json_full(files)), p_text(message)])?
+    let _ = record_event(mut c, p, "propose", .Some(id.clone()), ",\"revision\":${json_str(expected_revision)}")?
+    "{\"id\":${json_str(pid)},\"status\":\"pending\"}"
+}
+
+pub fn list_proposals(mut c: pg.Conn, p: Principal) -> str needs { std.sys.Net, std.sys.Poll } fails { ApiErr } {
+    let params: Vec<pg.Param> = []
+    let filter: str = ""
+    if p.role != "admin" {
+        filter = " WHERE client_id = $1".clone()
+        params.push(p_text(p.id.clone()))
+    }
+    let sql: str = "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (SELECT id, skill_id AS \"skillId\", client_id AS \"clientId\", client_name AS \"clientName\", message, status, created_at::text AS \"createdAt\", reviewed_at::text AS \"reviewedAt\", published_revision AS \"publishedRevision\" FROM proposals${filter} ORDER BY created_at DESC LIMIT 200) t"
+    let r: pg.QueryResult = db_query(mut c, sql, params.view_of())?
+    rt_text(r, 0u64, 0u64)
+}
+
+pub fn proposal_detail(mut c: pg.Conn, p: Principal, id: str) -> str needs { std.sys.Net, std.sys.Poll } fails { ApiErr } {
+    let r: pg.QueryResult = db_query(mut c,
+        "SELECT row_to_json(t)::text FROM (SELECT id, skill_id AS \"skillId\", client_id AS \"clientId\", client_name AS \"clientName\", expected_revision AS \"expectedRevision\", files, message, status, created_at::text AS \"createdAt\", reviewed_at::text AS \"reviewedAt\", reviewer, published_revision AS \"publishedRevision\" FROM proposals WHERE id = $1) t",
+        [p_text(id.clone())])?
+    if r.rows.len() == 0u64 { fail problem(404u16, "Proposal not found") }
+    let row_json: str = rt_text(r, 0u64, 0u64)
+    let pv: std.json.Value = match parse_value(row_json) { .Some(x) => x, .None => fail ApiErr.Internal }
+    let client_id: str = value_str(pv, "clientId") ?? ""
+    if p.role != "admin" && client_id != p.id { fail problem(404u16, "Proposal not found") }
+    let skill_id: str = value_str(pv, "skillId") ?? ""
+    let expected: str = value_str(pv, "expectedRevision") ?? ""
+    let base: RevisionRow = revision_for(mut c, p, skill_id, .Some(expected))?
+    let files_val: std.json.Value = match pv.get_view("files") { .Some(x) => x.to_owned(), .None => std.json.Value.Null }
+    let files_txt: str = std.json.encode(files_val)
+    let merged: str = "{\"id\":${json_str(value_str(pv, "id") ?? "")},\"skillId\":${json_str(value_str(pv, "skillId") ?? "")},\"clientId\":${json_str(value_str(pv, "clientId") ?? "")},\"clientName\":${json_str(value_str(pv, "clientName") ?? "")},\"expectedRevision\":${json_str(value_str(pv, "expectedRevision") ?? "")},\"files\":${files_txt},\"message\":${json_str(value_str(pv, "message") ?? "")},\"status\":${json_str(value_str(pv, "status") ?? "")},\"createdAt\":${json_str(value_str(pv, "createdAt") ?? "")},\"reviewedAt\":"
+    if value_str(pv, "reviewedAt") is .Some(x) { merged.push(json_str(x)) } else { merged.push("null") }
+    merged.push(",\"reviewer\":")
+    if value_str(pv, "reviewer") is .Some(x) { merged.push(json_str(x)) } else { merged.push("null") }
+    merged.push(",\"publishedRevision\":")
+    if value_str(pv, "publishedRevision") is .Some(x) { merged.push(json_str(x)) } else { merged.push("null") }
+    merged.push(",\"baseFiles\":${files_json_full(files_from_json(base.files_json))}}")
+    merged
+}
+
+pub fn review_proposal(mut c: pg.Conn, p: Principal, id: str, decision: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { ApiErr } {
+    if p.role != "admin" { fail problem(403u16, "Administrator access required") }
+    let r: pg.QueryResult = db_query(mut c,
+        "SELECT skill_id, client_name, expected_revision, files::text, message, status FROM proposals WHERE id = $1",
+        [p_text(id.clone())])?
+    if r.rows.len() == 0u64 { fail problem(404u16, "Proposal not found") }
+    if rt_text(r, 0u64, 5u64) != "pending" { fail problem(409u16, "Proposal already reviewed") }
+    let skill_id: str = rt_text(r, 0u64, 0u64)
+    let client_name: str = rt_text(r, 0u64, 1u64)
+    let expected: str = rt_text(r, 0u64, 2u64)
+    let files: Vec<SkillFile> = files_from_json(rt_text(r, 0u64, 3u64))
+    let message: str = rt_text(r, 0u64, 4u64)
+    let published_rev: Option<str> = .None
+    if decision == "approve" {
+        let publisher: Principal = Principal { id: p.id.clone(), name: "${p.name} (proposal by ${client_name})", role: p.role.clone(), all_skills: p.all_skills, skill_ids: p.skill_ids.clone(), profile_id: p.profile_id.clone(), permissions: .None, ctx_source: p.ctx_source.clone(), ctx_harness: p.ctx_harness.clone(), ctx_model: p.ctx_model.clone() }
+        let res: PublishResult = publish(mut c, publisher, skill_id, files, .Some(expected), message, false, .None, .None)?
+        published_rev = .Some(res.revision.clone())
+    }
+    let status: str = if decision == "approve" { "approved".clone() } else { "rejected".clone() }
+    let pub_param: pg.Param = match published_rev { .Some(x) => p_text(x), .None => p_null() }
+    let _ = db_exec(mut c,
+        "UPDATE proposals SET status = $1, reviewer = $2, reviewed_at = now(), published_revision = $3 WHERE id = $4",
+        [p_text(status), p_text(p.name.clone()), pub_param, p_text(id)])?
+    let rev_json: str = match published_rev { .Some(x) => json_str(x), .None => "null".clone() }
+    "{\"ok\":true,\"revision\":${rev_json}}"
+}
+
+pub fn events_list(mut c: pg.Conn, p: Principal, req: http.Request) -> str needs { std.sys.Net, std.sys.Poll } fails { ApiErr } {
+    if p.role != "admin" { fail problem(403u16, "Administrator access required") }
+    let params: Vec<pg.Param> = []
+    let conds: str = ""
+    if query_param(req, "skillId") is .Some(sid) {
+        if sid.len() > 0u64 {
+            params.push(p_text(sid))
+            conds.push("skill_id = $")
+            conds.push("${params.len()}")
+        }
+    }
+    let op: str = query_param(req, "operation") ?? "".clone()
+    if op.len() > 0u64 {
+        if op != "reads" && op != "usage" && op != "legacy" && op != "web" { fail problem(400u16, "Invalid request") }
+        if conds.len() > 0u64 { conds.push(" AND ") }
+        if op == "usage" { conds.push("operation = 'reported_use'") }
+        else if op == "reads" { conds.push("operation IN ('load','read_file','bundle') AND context->>'source' IN ('mcp','cli')") }
+        else if op == "legacy" { conds.push("COALESCE(context->>'source','legacy') = 'legacy'") }
+        else if op == "web" { conds.push("context->>'source' = 'web'") }
+    }
+    let offset: u64 = 0u64
+    if query_param(req, "offset") is .Some(raw) {
+        let parsed: u64 = try { std.num.parse_u64(raw)? } catch { _ => fail problem(400u16, "Invalid request") }
+        offset = parsed
+    }
+    let where_sql: str = if conds.len() == 0u64 { "".clone() } else { " WHERE ${conds}".clone() }
+    let sql: str = "SELECT COALESCE(json_agg(row_to_json(t)), '[]'::json)::text FROM (SELECT id, client_id AS \"clientId\", client_name AS \"clientName\", operation, skill_id AS \"skillId\", context, created_at::text AS \"createdAt\" FROM events${where_sql} ORDER BY created_at DESC, id LIMIT 100 OFFSET ${offset}) t"
+    let r: pg.QueryResult = db_query(mut c, sql, params.view_of())?
+    rt_text(r, 0u64, 0u64)
+}
+
+
+
+
+
+

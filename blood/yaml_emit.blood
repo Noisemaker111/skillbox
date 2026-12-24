@@ -1,0 +1,246 @@
+namespace skillbox_server
+
+fn hex_digit(n: u32) -> u8 {
+    if n < 10u32 { return (48u32 + n).to_u8() }
+    (55u32 + n).to_u8()
+}
+
+fn hex_fixed(c: u32, digits: u64) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = digits
+    while i > 0u64 {
+        i -= 1u64
+        let shift: u32 = (i * 4u64).to_u32()
+        out.push_byte(hex_digit((c >> shift) & 15u32))
+    }
+    try { out.to_str()? } catch { _ => "" }
+}
+
+fn has_non_ascii(s: str) -> bool {
+    let bytes: [u8] = s
+    for b in bytes { if b >= 128u8 { return true } }
+    false
+}
+
+fn yaml_double_quote(s: str) -> str {
+    let out: str = "\""
+    let i: u64 = 0u64
+    for c in s.chars() {
+        if c < 128u32 {
+            let b: u8 = c.to_u8()
+            if b == '"' { out.push("\\\"") }
+            else if b == '\\' { out.push("\\\\") }
+            else if b == '\n' { out.push("\\n") }
+            else if b == '\r' { out.push("\\r") }
+            else if b == '\t' { out.push("\\t") }
+            else {
+                let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+                tmp.push_byte(b)
+                out.push(try { tmp.to_str()? } catch { _ => "" })
+            }
+        } else if c > 0xFFFFu32 {
+            out.push("\\U")
+            out.push(hex_fixed(c, 8u64))
+        } else {
+            out.push("\\u")
+            out.push(hex_fixed(c, 4u64))
+        }
+        i += 1u64
+    }
+    let _ = i
+    out.push("\"")
+    out
+}
+
+fn yaml_single_quote(s: str) -> str {
+    let out: str = "'"
+    let bytes: [u8] = s
+    for b in bytes {
+        if b == '\'' { out.push("''") } else {
+            let tmp: std.bytes.Bytes = std.bytes.Bytes.new()
+            tmp.push_byte(b)
+            out.push(try { tmp.to_str()? } catch { _ => "" })
+        }
+    }
+    out.push("'")
+    out
+}
+
+fn plain_ambiguous(s: str) -> bool {
+    let low: str = lower_ascii(s)
+    if low == "true" || low == "false" || low == "null" || low == "~" || low == "yes" || low == "no" || low == "on" || low == "off" { return true }
+    if is_yaml_number(s) { return true }
+    // Date-like or version-like leading numbers are quoted by js-yaml when they look like timestamps.
+    if s.starts_with(">=") || s.starts_with("<=") || s.starts_with(">") || s.starts_with("<") { return true }
+    false
+}
+
+fn yaml_scalar_str(s: str) -> str {
+    if s.len() == 0u64 { return "''".clone() }
+    if has_non_ascii(s) { return yaml_double_quote(s) }
+    let first: u8 = s.byte(0u64)
+    let special: bool = false
+    let specials: str = "-?:,[]{}#&*!|>'\"%@`"
+    let special_bytes: [u8] = specials
+    for b in special_bytes {
+        if first == b { special = true }
+    }
+    let needs_single: bool = special
+    if s.trim() != s { needs_single = true }
+    if s.contains(":") { needs_single = true }
+    if s.contains(", ") { needs_single = true }
+    if s.contains(" #") { needs_single = true }
+    if s.contains("\n") || s.contains("\t") { needs_single = true }
+    if plain_ambiguous(s) { needs_single = true }
+    if needs_single { return yaml_single_quote(s) }
+    s.clone()
+}
+
+fn yaml_scalar(v: view std.json.Value) -> str {
+    if v.is_null() { return "null".clone() }
+    if v.as_bool() is .Some(b) { return json_bool(b) }
+    if v.as_str() is .Some(s) { return yaml_scalar_str(s) }
+    let owned: std.json.Value = v.to_owned()
+    owned.encode()
+}
+
+fn value_kind(v: view std.json.Value) -> std.json.Kind {
+    v.kind()
+}
+
+fn emit_pairs(mut out: str, pairs: Vec<(str, std.json.Value)>, indent: u64) {
+    let pad: str = ""
+    for _ in 0..indent { pad.push(" ") }
+    for i in 0..pairs.len() {
+        let key: str = pairs[i].0
+        let val: std.json.Value = pairs[i].1.clone()
+        out.push(pad)
+        out.push(key)
+        out.push(":")
+        let k: std.json.Kind = value_kind(val)
+        if k == std.json.Kind.Array {
+            if val.len() == 0u64 {
+                out.push(" []\n")
+            } else {
+                out.push("\n")
+                for j in 0..val.len() {
+                    let item: std.json.Value = match val.at_view(j) { .Some(x) => x.to_owned(), .None => std.json.Value.Null }
+                    out.push(pad)
+                    out.push("  - ")
+                    let ik: std.json.Kind = value_kind(item)
+                    if ik == std.json.Kind.Object {
+                        emit_object_first(mut out, object_pairs(item), indent + 4u64)
+                    } else if ik == std.json.Kind.Array {
+                        out.push("[]")
+                        out.push("\n")
+                    } else {
+                        out.push(yaml_scalar(item))
+                        out.push("\n")
+                    }
+                }
+            }
+        } else if k == std.json.Kind.Object {
+            let cp: Vec<(str, std.json.Value)> = object_pairs(val)
+            if cp.len() == 0u64 {
+                out.push(" {}\n")
+            } else {
+                out.push("\n")
+                emit_pairs(mut out, cp, indent + 2u64)
+            }
+        } else {
+            out.push(" ")
+            out.push(yaml_scalar(val))
+            out.push("\n")
+        }
+    }
+}
+
+fn emit_object_first(mut out: str, pairs: Vec<(str, std.json.Value)>, indent: u64) {
+    // Block sequence item that is a mapping: first key follows "- ", rest indented.
+    let pad: str = ""
+    for _ in 0..(indent - 2u64) { pad.push(" ") }
+    for i in 0..pairs.len() {
+        let key: str = pairs[i].0
+        let val: std.json.Value = pairs[i].1.clone()
+        if i == 0u64 {
+            out.push("${key}:")
+        } else {
+            out.push(pad)
+            out.push("  ${key}:")
+        }
+        let k: std.json.Kind = value_kind(val)
+        if k == std.json.Kind.Array {
+            out.push(" []\n")
+        } else if k == std.json.Kind.Object {
+            out.push(" {}\n")
+        } else {
+            out.push(" ")
+            out.push(yaml_scalar(val))
+            out.push("\n")
+        }
+    }
+}
+
+fn object_pairs(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                out.push((keys[i].clone(), values[i].clone()))
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Serializes revision metadata's `frontmatter` object merged with patches as block-style YAML,
+/// mirroring the js-yaml output used by gray-matter stringify.
+pub fn yaml_dump_frontmatter(meta_json: str, patches: Vec<(str, str)>) -> str fails { ApiErr } {
+    let meta: std.json.Value = match parse_value(meta_json) { .Some(x) => x, .None => fail ApiErr.Internal }
+    let fm_view: view std.json.Value = match meta.get_view("frontmatter") { .Some(x) => x, .None => fail ApiErr.Internal }
+    let fm_owned: std.json.Value = fm_view.to_owned()
+    let base_pairs: Vec<(str, std.json.Value)> = object_pairs(fm_owned)
+    let keys: Vec<str> = []
+    let vals: Vec<std.json.Value> = []
+    let applied: Vec<str> = []
+    for i in 0..base_pairs.len() {
+        let key: str = base_pairs[i].0.clone()
+        let val: std.json.Value = base_pairs[i].1.clone()
+        for j in 0..patches.len() {
+            if patches[j].0 == key {
+                val = match parse_value(patches[j].1) { .Some(x) => x, .None => fail ApiErr.Internal }
+                applied.push(key.clone())
+            }
+        }
+        keys.push(key)
+        vals.push(val)
+    }
+    for j in 0..patches.len() {
+        let found: bool = false
+        for a in applied { if a == patches[j].0 { found = true } }
+        if !found {
+            let val: std.json.Value = match parse_value(patches[j].1) { .Some(x) => x, .None => fail ApiErr.Internal }
+            keys.push(patches[j].0.clone())
+            vals.push(val)
+        }
+    }
+    let pairs: Vec<(str, std.json.Value)> = []
+    for i in 0..keys.len() { pairs.push((keys[i].clone(), vals[i].clone())) }
+    let out: str = ""
+    emit_pairs(mut out, pairs, 0u64)
+    out
+}
+
+/// Builds a full SKILL.md from revision metadata frontmatter plus patches and the prior body.
+pub fn rewrite_skill_md(meta_json: str, original_text: str, patches: Vec<(str, str)>) -> Option<str> fails { ApiErr } {
+    let body: str = match frontmatter_body(original_text) { .Some(b) => b, .None => return .None }
+    let header: str = yaml_dump_frontmatter(meta_json, patches)?
+    let out: str = "---\n"
+    out.push(header)
+    out.push("---\n")
+    out.push(body)
+    .Some(out)
+}
+
+
