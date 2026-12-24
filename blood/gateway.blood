@@ -1,0 +1,170 @@
+namespace skillbox_server
+
+pub struct GatewayConfig {
+    pub revision: str,
+    pub provider: str,
+    pub k_vercel: Option<str>,
+    pub k_typesafe: Option<str>,
+    pub k_openrouter: Option<str>,
+}
+
+pub fn gateway_unconfigured() -> GatewayConfig {
+    GatewayConfig { revision: "unconfigured".clone(), provider: "vercel".clone(), k_vercel: .None, k_typesafe: .None, k_openrouter: .None }
+}
+
+pub fn gateway_provider_for_key(cfg: GatewayConfig) -> Option<str> {
+    if cfg.provider == "vercel" { return cfg.k_vercel.clone() }
+    if cfg.provider == "typesafe" { return cfg.k_typesafe.clone() }
+    if cfg.provider == "openrouter" { return cfg.k_openrouter.clone() }
+    .None
+}
+
+fn opt_json_str(v: Option<str>) -> str {
+    match v {
+        .Some(s) => json_str(s),
+        .None => "null".clone(),
+    }
+}
+
+pub fn gateway_config_plain_json(cfg: GatewayConfig) -> str {
+    "{\"revision\":${json_str(cfg.revision)},\"provider\":${json_str(cfg.provider)},\"keys\":{\"vercel\":${opt_json_str(cfg.k_vercel)},\"typesafe\":${opt_json_str(cfg.k_typesafe)},\"openrouter\":${opt_json_str(cfg.k_openrouter)}}}"
+}
+
+fn decode_gateway_config(plain_json: str) -> Result<GatewayConfig, ApiErr> {
+    let parsed: Option<std.json.Value> = parse_value(plain_json)
+    let v: std.json.Value = match parsed { .Some(x) => x, .None => return .Err(ApiErr.Internal) }
+    if !v.is_object() { return .Err(ApiErr.Internal) }
+    let revision: str = match value_str(v, "revision") { .Some(r) => r, .None => return .Err(ApiErr.Internal) }
+    let provider: str = value_str(v, "provider") ?? "vercel".clone()
+    if provider != "vercel" && provider != "typesafe" && provider != "openrouter" { return .Err(ApiErr.Internal) }
+    let k_vercel: Option<str> = .None
+    let k_typesafe: Option<str> = .None
+    let k_openrouter: Option<str> = .None
+    if v.get_view("keys") is .Some(keys) && keys.is_object() {
+        if keys.get_view("vercel") is .Some(x) {
+            match x.as_str() { .Some(s) => { k_vercel = .Some(s.clone()) }, .None => {} }
+        }
+        if keys.get_view("typesafe") is .Some(x) {
+            match x.as_str() { .Some(s) => { k_typesafe = .Some(s.clone()) }, .None => {} }
+        }
+        if keys.get_view("openrouter") is .Some(x) {
+            match x.as_str() { .Some(s) => { k_openrouter = .Some(s.clone()) }, .None => {} }
+        }
+    } else {
+        // Legacy Gateway-only settings stored { revision, apiKey }.
+        if v.get_view("apiKey") is .Some(x) {
+            match x.as_str() { .Some(s) => { k_vercel = .Some(s.clone()) }, .None => {} }
+        }
+    }
+    .Ok(GatewayConfig { revision, provider, k_vercel, k_typesafe, k_openrouter })
+}
+
+pub fn gateway_read(mut c: pg.Conn) -> GatewayConfig needs { std.sys.Net, std.sys.Poll, AppConfig, std.sys.Fs } fails { ApiErr } {
+    let r: pg.QueryResult = db_query(mut c, "SELECT value::text FROM workspace_settings WHERE id='ai_gateway'", [])?
+    if r.rows.len() == 0u64 { return gateway_unconfigured() }
+    let sealed: str = rt_text(r, 0u64, 0u64)
+    let plain: str = open_json(sealed)?
+    match decode_gateway_config(plain) {
+        .Ok(cfg) => cfg,
+        .Err(e) => fail e,
+    }
+}
+
+pub fn gateway_status_json(cfg: GatewayConfig) -> str {
+    let current_configured: bool = gateway_provider_for_key(cfg) is .Some(_)
+    "{\"provider\":${json_str(cfg.provider)},\"configured\":${json_bool(current_configured)},\"providers\":{\"vercel\":{\"configured\":${json_bool(cfg.k_vercel is .Some(_))}},\"typesafe\":{\"configured\":${json_bool(cfg.k_typesafe is .Some(_))}},\"openrouter\":{\"configured\":${json_bool(cfg.k_openrouter is .Some(_))}}},\"revision\":${json_str(cfg.revision)}}"
+}
+
+pub fn gateway_settings_body(mut c: pg.Conn) -> str needs { std.sys.Net, std.sys.Poll, AppConfig, std.sys.Fs } fails { ApiErr } {
+    let cfg: GatewayConfig = gateway_read(mut c)?
+    gateway_status_json(cfg)
+}
+
+fn has_whitespace(s: str) -> bool {
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if b <= 32u8 || b == 127u8 { return true }
+    }
+    false
+}
+
+pub fn gateway_configure_body(mut c: pg.Conn, body: view std.json.Value) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, AppConfig, std.sys.Fs } fails { ApiErr } {
+    if !body.is_object() { fail problem(400u16, "Invalid request") }
+    let provider_set: bool = body.get_view("provider") is .Some(_)
+    let api_key_set: bool = body.get_view("apiKey") is .Some(_)
+    let allowed_count: u64 = (if provider_set { 1u64 } else { 0u64 }) + (if api_key_set { 1u64 } else { 0u64 })
+    if body.len() != allowed_count { fail problem(400u16, "Invalid request") }
+    let provider: str = "vercel".clone()
+    if provider_set {
+        let pv: view std.json.Value = body.get_view("provider") ?? std.json.Value.Null
+        let ps: Option<str> = pv.as_str()
+        match ps {
+            .Some(s) => {
+                if s != "vercel" && s != "typesafe" && s != "openrouter" {
+                    fail problem(400u16, "Invalid request")
+                }
+                provider = s.clone()
+            }
+            .None => fail problem(400u16, "Invalid request"),
+        }
+    }
+    let api_key_null: bool = false
+    let api_key_val: str = ""
+    if api_key_set {
+        let av: view std.json.Value = body.get_view("apiKey") ?? std.json.Value.Null
+        if av.is_null() {
+            api_key_null = true
+        } else {
+            let as_: Option<str> = av.as_str()
+            match as_ {
+                .Some(s) => {
+                    let t: str = s.trim()
+                    if t.len() < 1u64 || t.len() > 512u64 || has_whitespace(t) {
+                        fail problem(400u16, "Invalid request")
+                    }
+                    api_key_val = t.clone()
+                }
+                .None => fail problem(400u16, "Invalid request"),
+            }
+        }
+    }
+    if !provider_set && !api_key_set {
+        fail problem(400u16, "Invalid request")
+    }
+    let _ = db_simple(mut c, "BEGIN")?
+    try {
+        let _ = db_query(mut c, "SELECT pg_advisory_xact_lock(hashtext('skillbox-provider-settings'))", [])?
+        let r: pg.QueryResult = db_query(mut c, "SELECT value::text FROM workspace_settings WHERE id='ai_gateway'", [])?
+        let mut_cfg: GatewayConfig = if r.rows.len() == 0u64 {
+            gateway_unconfigured()
+        } else {
+            let plain: str = open_json(rt_text(r, 0u64, 0u64))?
+            match decode_gateway_config(plain) { .Ok(x) => x, .Err(e) => fail e }
+        }
+        mut_cfg.provider = provider.clone()
+        if api_key_set {
+            if api_key_null {
+                if provider == "vercel" { mut_cfg.k_vercel = .None }
+                else if provider == "typesafe" { mut_cfg.k_typesafe = .None }
+                else { mut_cfg.k_openrouter = .None }
+            } else {
+                if provider == "vercel" { mut_cfg.k_vercel = .Some(api_key_val.clone()) }
+                else if provider == "typesafe" { mut_cfg.k_typesafe = .Some(api_key_val.clone()) }
+                else { mut_cfg.k_openrouter = .Some(api_key_val.clone()) }
+            }
+        }
+        mut_cfg.revision = uuid_v4()?
+        let plain2: str = gateway_config_plain_json(mut_cfg)
+        let sealed: str = seal_json(plain2)?
+        let _ = db_exec(mut c,
+            "INSERT INTO workspace_settings(id,value) VALUES ('ai_gateway',$1::jsonb) ON CONFLICT(id) DO UPDATE SET value=excluded.value",
+            [p_text(sealed)])?
+        let _ = db_simple(mut c, "COMMIT")?
+        gateway_status_json(mut_cfg)
+    } catch {
+        e => {
+            try { let _ = db_simple(mut c, "ROLLBACK")? } catch { _ => {} }
+            fail e
+        }
+    }
+}

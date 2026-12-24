@@ -301,7 +301,7 @@ pub fn matching_product_tokens(raw: str) -> Option<Vec<str>> {
     .None
 }
 
-fn compatibility_string(fm: view std.json.Value) -> str fails { ApiErr } {
+pub fn compatibility_string(fm: view std.json.Value) -> str fails { ApiErr } {
     if !fm_has(fm, "compatibility") { return "" }
     let val: view std.json.Value = fm.get_view("compatibility") ?? fail problem(400u16, "Compatibility must be a string")
     if val.is_null() { return "" }
@@ -443,7 +443,7 @@ fn products_from_compatibility(text: str) -> Vec<str> {
     out
 }
 
-fn declared_harnesses(fm: view std.json.Value) -> str fails { ApiErr } {
+pub fn declared_harnesses(fm: view std.json.Value) -> str fails { ApiErr } {
     let sh: Option<Vec<str>> = structured_harnesses(fm)?
     if sh is .Some(list) {
         if list.len() > 0u64 {

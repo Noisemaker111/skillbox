@@ -1,0 +1,670 @@
+namespace skillbox_server
+
+const GH_API: str = "https://api.github.com"
+const GH_MAX_FILES: u64 = 400u64
+const GH_MAX_BYTES: u64 = 8_000_000u64
+const GH_MAX_FILE_BYTES: u64 = 2_000_000u64
+
+pub struct GitHubTarget {
+    pub repository: str,
+    pub kind: str,
+    pub segments: Vec<str>,
+}
+
+pub struct GhEntry {
+    pub path: str,
+    pub mode: str,
+    pub typ: str,
+    pub sha: str,
+    pub size: Option<u64>,
+}
+
+pub struct GhResolved {
+    pub commit: str,
+    pub path: str,
+    pub entries: Vec<GhEntry>,
+}
+
+pub struct GitHubPrepared {
+    pub kind_catalog: bool,
+    pub catalog_url: str,
+    pub commit: str,
+    pub candidates: Vec<str>,
+    pub id: str,
+    pub source_json: str,
+    pub repository: str,
+    pub files: Vec<SkillFile>,
+    pub instructions: str,
+    pub skipped: Vec<str>,
+    pub warnings_json: str,
+}
+
+fn is_sha40(s: str) -> bool {
+    if s.len() != 40u64 { return false }
+    for i in 0..40u64 {
+        let b: u8 = s.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+pub fn parse_github_url(value: str) -> Result<GitHubTarget, ApiErr> {
+    let s: str = value.trim()
+    let prefix: str = "https://github.com/"
+    if !s.starts_with(prefix) { return .Err(problem(400u16, "Use a public https://github.com repository, tree, or SKILL.md URL without query parameters")) }
+    let rest: str = s[prefix.len()..s.len()].clone()
+    if rest.len() == 0u64 || rest.contains("?") || rest.contains("#") {
+        return .Err(problem(400u16, "Use a public https://github.com repository, tree, or SKILL.md URL without query parameters"))
+    }
+    let core: str = rest.clone()
+    if core.ends_with("/") { core = core[0..core.len() - 1u64].clone() }
+    if core.len() == 0u64 { return .Err(problem(400u16, "Use a public https://github.com repository, tree, or SKILL.md URL without query parameters")) }
+    let raw_parts: Vec<str> = core.split("/")
+    let parts: Vec<str> = []
+    for raw in raw_parts {
+        let dec_opt: Option<str> = decode_uri_component(raw)
+        let dec: str = match dec_opt {
+            .Some(d) => d,
+            .None => return .Err(problem(400u16, "Invalid GitHub URL encoding")),
+        }
+        if dec.len() == 0u64 || dec == "." || dec == ".." || dec.contains("\\") || dec.contains("/") {
+            return .Err(problem(400u16, "Invalid GitHub URL path"))
+        }
+        for i in 0..dec.len() {
+            if dec.byte(i) < 32u8 { return .Err(problem(400u16, "Invalid GitHub URL path")) }
+        }
+        parts.push(dec)
+    }
+    if parts.len() < 2u64 { return .Err(problem(400u16, "Invalid GitHub repository")) }
+    let owner: str = parts[0u64].clone()
+    let repo: str = parts[1u64].clone()
+    if repo.ends_with(".git") { repo = repo[0..repo.len() - 4u64].clone() }
+    if !valid_gh_owner(owner.clone()) || !valid_gh_repo(repo.clone()) {
+        return .Err(problem(400u16, "Invalid GitHub repository"))
+    }
+    if parts.len() == 2u64 {
+        return .Ok(GitHubTarget { repository: "${owner}/${repo}", kind: "repo".clone(), segments: [] })
+    }
+    let kind: str = parts[2u64].clone()
+    let segs: Vec<str> = parts.slice(3u64, parts.len())
+    if (kind != "tree" && kind != "blob") || segs.len() == 0u64 || segs.len() > 20u64 {
+        return .Err(problem(400u16, "Use a repository, tree folder, or SKILL.md file URL"))
+    }
+    if kind == "blob" && segs[segs.len() - 1u64] != "SKILL.md" {
+        return .Err(problem(400u16, "File URLs must point to SKILL.md"))
+    }
+    .Ok(GitHubTarget { repository: "${owner}/${repo}", kind, segments: segs })
+}
+
+fn valid_gh_owner(s: str) -> bool {
+    if s.len() == 0u64 || s.len() > 39u64 { return false }
+    let b0: u8 = s.byte(0u64)
+    if !((b0 >= 'a' && b0 <= 'z') || (b0 >= 'A' && b0 <= 'Z') || (b0 >= '0' && b0 <= '9')) { return false }
+    for i in 1u64..s.len() {
+        let b: u8 = s.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-') { return false }
+    }
+    true
+}
+
+fn valid_gh_repo(s: str) -> bool {
+    if s.len() == 0u64 || s.len() > 100u64 || s == "." || s == ".." { return false }
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        let ok: bool = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '.' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn excluded_import_path(path: str) -> bool {
+    for part in path.split("/") {
+        if part == ".git" || part == "node_modules" || part == "__pycache__" || part == ".venv" || part == ".DS_Store" || part == "sync.json" || part == ".env" || part.starts_with(".env.") {
+            return true
+        }
+    }
+    false
+}
+
+fn is_word_b(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+pub fn has_embedded_secret_bytes(data: [u8]) -> bool {
+    let n: u64 = data.len()
+    if n == 0u64 { return false }
+    let text: str = try { std.text.from_utf8_slice(data)? } catch { _ => "" }
+    let n_text: u64 = text.len()
+    if n_text > 0u64 {
+        // BEGIN private key variants
+        let marker: str = "-----BEGIN "
+        let pos: u64 = 0u64
+        while pos < n_text {
+            let found: Option<u64> = try { .Some(text.find_from(marker, pos)?) } catch { _ => .None }
+            if found is .None { break }
+            let at: u64 = found ?? n_text
+            let rest: str = text[at + 11u64..n_text].clone()
+            let ok_head: bool = rest.starts_with("PRIVATE KEY-----") || rest.starts_with("RSA PRIVATE KEY-----") || rest.starts_with("OPENSSH PRIVATE KEY-----") || rest.starts_with("EC PRIVATE KEY-----")
+            if ok_head { return true }
+            pos = at + 1u64
+        }
+    }
+    // Token patterns: scan ASCII bytes.
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = data[i]
+        let boundary: bool = i == 0u64 || !is_word_b(data[i - 1u64])
+        if boundary && b == 'g' && i + 4u64 <= n && data[i + 1u64] == 'h' && (data[i + 2u64] == 'p' || data[i + 2u64] == 'o' || data[i + 2u64] == 'u' || data[i + 2u64] == 's' || data[i + 2u64] == 'r') && data[i + 3u64] == '_' {
+            let k: u64 = i + 4u64
+            while k < n && is_ascii_alnum(data[k]) { k += 1u64 }
+            if k - (i + 4u64) >= 30u64 { return true }
+        }
+        if boundary && b == 'g' && i + 11u64 <= n {
+            let p: str = "github_pat_"
+            let okp: bool = true
+            for j in 0..11u64 {
+                if data[i + j] != p.byte(j) { okp = false }
+            }
+            if okp {
+                let k: u64 = i + 11u64
+                while k < n && (is_ascii_alnum(data[k]) || data[k] == '_') { k += 1u64 }
+                if k - (i + 11u64) >= 40u64 { return true }
+            }
+        }
+        if boundary && b == 's' && i + 3u64 <= n && data[i + 1u64] == 'k' && data[i + 2u64] == '-' {
+            let start: u64 = i + 3u64
+            if start + 5u64 <= n && data[start] == 'p' && data[start + 1u64] == 'r' && data[start + 2u64] == 'o' && data[start + 3u64] == 'j' && data[start + 4u64] == '-' {
+                start += 5u64
+            }
+            let k: u64 = start
+            while k < n && (is_ascii_alnum(data[k]) || data[k] == '_' || data[k] == '-') { k += 1u64 }
+            if k - start >= 40u64 { return true }
+        }
+        i += 1u64
+    }
+    false
+}
+
+fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+fn gh_now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+fn gh_remaining(start_ms: u64) -> u64 needs { std.sys.Clock } {
+    let elapsed: u64 = gh_now_ms() - start_ms
+    if elapsed >= 30_000u64 { return 0u64 }
+    30_000u64 - elapsed
+}
+
+fn gh_headers() -> Vec<(str, str)> {
+    let h: Vec<(str, str)> = []
+    h.push(("Accept".clone(), "application/vnd.github+json".clone()))
+    h.push(("User-Agent".clone(), "Skillbox".clone()))
+    h.push(("X-GitHub-Api-Version".clone(), "2022-11-28".clone()))
+    h
+}
+
+fn gh_json(url: str, missing: bool, start_ms: u64) -> Result<Option<std.json.Value>, ApiErr> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let rem: u64 = gh_remaining(start_ms)
+    if rem == 0u64 { return .Err(problem(408u16, "GitHub import timed out or was cancelled")) }
+    let res: Result<OutboundResponse, str> = outbound_request("GET".clone(), url, gh_headers(), .None, 4_000_001u64, rem)
+    let resp: OutboundResponse = match res {
+        .Ok(r) => r,
+        .Err(_) => {
+            if gh_remaining(start_ms) == 0u64 { return .Err(problem(408u16, "GitHub import timed out or was cancelled")) }
+            return .Err(problem(502u16, "GitHub import failed"))
+        }
+    }
+    if resp.content_length is .Some(cl) {
+        let cln: u64 = try { std.num.parse_u64(cl.trim())? } catch { _ => 0u64 }
+        if cln > 4_000_000u64 { return .Err(problem(413u16, "GitHub response exceeds import limits")) }
+    }
+    if resp.bytes.len() > 4_000_000u64 { return .Err(problem(413u16, "GitHub response exceeds import limits")) }
+    if (resp.status == 404u16 || resp.status == 422u16) && missing { return .Ok(.None) }
+    if !(resp.status >= 200u16 && resp.status < 300u16) {
+        if resp.status == 403u16 || resp.status == 429u16 { return .Err(problem(429u16, "GitHub public API limit reached; try again later")) }
+        if resp.status == 404u16 { return .Err(problem(404u16, "Public repository or ref not found; private repositories are not supported")) }
+        return .Err(problem(502u16, "GitHub request failed"))
+    }
+    match parse_value(resp.body) {
+        .Some(v) => .Ok(.Some(v)),
+        .None => .Err(problem(502u16, "GitHub import failed")),
+    }
+}
+
+fn encode_path(path: str) -> str {
+    let segs: Vec<str> = path.split("/")
+    let out: str = ""
+    for i in 0..segs.len() {
+        if i > 0u64 { out.push("/") }
+        out.push(encode_uri_component(segs[i]))
+    }
+    out
+}
+
+fn source_url(repo: str, commit: str, path: str) -> str {
+    if path.len() == 0u64 { "https://github.com/${repo}/tree/${commit}".clone() } else { "https://github.com/${repo}/tree/${commit}/${encode_path(path)}".clone() }
+}
+
+fn under(path: str, root: str) -> bool {
+    if root.len() == 0u64 { return true }
+    if path == root { return true }
+    path.starts_with("${root}/")
+}
+
+fn last_segment(path: str) -> str {
+    let parts: Vec<str> = path.split("/")
+    if parts.len() == 0u64 { return "".clone() }
+    parts[parts.len() - 1u64].clone()
+}
+
+fn gh_str(v: view std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) && x.as_str() is .Some(s) { return s.clone() }
+    "".clone()
+}
+
+fn resolve_target(target: GitHubTarget, start_ms: u64) -> Result<GhResolved, ApiErr> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let base: str = "${GH_API}/repos/${target.repository}"
+    let commit_opt: Option<std.json.Value> = .None
+    let path: str = ""
+    if target.kind == "repo" {
+        let repo_res: Result<Option<std.json.Value>, ApiErr> = gh_json(base.clone(), false, start_ms)
+        let repo_v: std.json.Value = match repo_res { .Ok(.Some(v)) => v, .Ok(.None) => return .Err(problem(502u16, "GitHub request failed")), .Err(e) => return .Err(e) }
+        let branch: str = gh_str(repo_v, "default_branch")
+        if branch.len() == 0u64 { return .Err(problem(400u16, "Repository has no default branch")) }
+        let c_res: Result<Option<std.json.Value>, ApiErr> = gh_json("${base}/commits/${encode_uri_component(branch)}?per_page=1", false, start_ms)
+        match c_res {
+            .Ok(.Some(c)) => commit_opt = .Some(c),
+            .Ok(.None) => return .Err(problem(502u16, "GitHub request failed")),
+            .Err(e) => return .Err(e),
+        }
+    } else {
+        let segs: Vec<str> = target.segments.clone()
+        let max: u64 = if is_sha40(segs[0u64]) { 1u64 } else {
+            let minus: u64 = if target.kind == "blob" { 1u64 } else { 0u64 }
+            std.num.min(segs.len() - minus, 12u64)
+        }
+        let count: u64 = max
+        let found: bool = false
+        while count >= 1u64 {
+            let joined: str = std.text.join(segs.slice(0u64, count), "/")
+            let c_res: Result<Option<std.json.Value>, ApiErr> = gh_json("${base}/commits/${encode_uri_component(joined)}?per_page=1", true, start_ms)
+            match c_res {
+                .Ok(.Some(c)) => {
+                    commit_opt = .Some(c)
+                    path = std.text.join(segs.slice(count, segs.len()), "/")
+                    found = true
+                    break
+                }
+                .Ok(.None) => {}
+                .Err(e) => return .Err(e),
+            }
+            if count == 1u64 { break }
+            count -= 1u64
+        }
+        if !found { return .Err(problem(404u16, "Public repository or ref not found; use a full commit SHA for long branch names")) }
+        if target.kind == "blob" {
+            if path == "SKILL.md" { path = "".clone() }
+            else if path.ends_with("/SKILL.md") { path = path[0..path.len() - 9u64].clone() }
+        }
+    }
+    let commit_v: std.json.Value = match commit_opt { .Some(v) => v, .None => return .Err(problem(502u16, "GitHub request failed")) }
+    let commit_sha: str = gh_str(commit_v, "sha")
+    let tree_sha: str = ""
+    if commit_v.get_view("commit") is .Some(cv) && cv.get_view("tree") is .Some(tv) { tree_sha = gh_str(tv, "sha") }
+    if !is_sha40(commit_sha.clone()) || !is_sha40(tree_sha.clone()) {
+        return .Err(problem(502u16, "Invalid GitHub commit response"))
+    }
+    if target.segments.len() > 0u64 && is_sha40(target.segments[0u64].clone()) && target.segments[0u64] != commit_sha {
+        return .Err(problem(502u16, "GitHub returned a different commit than requested"))
+    }
+    let tree_res: Result<Option<std.json.Value>, ApiErr> = gh_json("${base}/git/trees/${tree_sha}?recursive=1", false, start_ms)
+    let tree_v: std.json.Value = match tree_res { .Ok(.Some(v)) => v, .Ok(.None) => return .Err(problem(502u16, "GitHub request failed")), .Err(e) => return .Err(e) }
+    if tree_v.get_view("truncated") is .Some(t) && t.as_bool() is .Some(true) {
+        return .Err(problem(413u16, "Repository tree is too large for URL import"))
+    }
+    let entries_arr: view std.json.Value = match tree_v.get_view("tree") { .Some(t) => t, .None => return .Err(problem(413u16, "Repository tree is too large for URL import")) }
+    if !entries_arr.is_array() || entries_arr.len() > 10_000u64 {
+        return .Err(problem(413u16, "Repository tree is too large for URL import"))
+    }
+    let entries: Vec<GhEntry> = []
+    for i in 0..entries_arr.len() {
+        let ev: view std.json.Value = match entries_arr.at_view(i) { .Some(x) => x, .None => return .Err(problem(400u16, "Repository contains an unsafe path")) }
+        if !ev.is_object() { return .Err(problem(400u16, "Repository contains an unsafe path")) }
+        let p_raw: Option<str> = if ev.get_view("path") is .Some(pv) { pv.as_str() } else { .None }
+        if p_raw is .None { return .Err(problem(400u16, "Repository contains an unsafe path")) }
+        let ep: str = p_raw ?? ""
+        if ep.len() > 1000u64 { return .Err(problem(400u16, "Repository contains an unsafe path")) }
+        for k in 0..ep.len() {
+            let b: u8 = ep.byte(k)
+            if b == '\\' || b < 32u8 { return .Err(problem(400u16, "Repository contains an unsafe path")) }
+        }
+        for part in ep.split("/") {
+            if part.len() == 0u64 || part == "." || part == ".." { return .Err(problem(400u16, "Repository contains an unsafe path")) }
+        }
+        let size: Option<u64> = if ev.get_view("size") is .Some(sv) { sv.as_u64() } else { .None }
+        entries.push(GhEntry {
+            path: ep,
+            mode: gh_str(ev, "mode"),
+            typ: gh_str(ev, "type"),
+            sha: gh_str(ev, "sha"),
+            size,
+        })
+    }
+    .Ok(GhResolved { commit: commit_sha, path, entries })
+}
+
+fn gh_prepare_inner(url: str, path_opt: Option<str>, start_ms: u64) -> Result<GitHubPrepared, ApiErr> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let target: GitHubTarget = match parse_github_url(url) { .Ok(t) => t, .Err(e) => return .Err(e) }
+    let resolved: GhResolved = match resolve_target(target.clone(), start_ms) { .Ok(r) => r, .Err(e) => return .Err(e) }
+    let candidates: Vec<str> = []
+    for e in resolved.entries {
+        if e.typ == "blob" && last_segment(e.path.clone()) == "SKILL.md" && under(e.path.clone(), resolved.path.clone()) && !excluded_import_path(e.path.clone()) {
+            let dir: str = if e.path == "SKILL.md" { "".clone() } else { e.path[0..e.path.len() - 9u64].clone() }
+            candidates.push(dir)
+        }
+    }
+    candidates.sort()
+    if candidates.len() == 0u64 { return .Err(problem(400u16, "No SKILL.md found in this repository or folder")) }
+    if candidates.len() > 100u64 { return .Err(problem(413u16, "Too many skills; use a URL for a smaller folder")) }
+    let selected: str = "".clone()
+    let mut_selected: bool = false
+    if path_opt is .Some(sel) {
+        let mut_in: bool = false
+        for c in candidates { if c == sel { mut_in = true } }
+        if !mut_in { return .Err(problem(400u16, "Choose a skill directory from this repository or folder")) }
+        selected = sel.clone()
+        mut_selected = true
+    } else {
+        let resolved_in: bool = false
+        for c in candidates { if c == resolved.path { resolved_in = true } }
+        if resolved_in {
+            selected = resolved.path.clone()
+            mut_selected = true
+        } else if candidates.len() == 1u64 {
+            selected = candidates[0u64].clone()
+            mut_selected = true
+        }
+    }
+    if !mut_selected {
+        let url_out: str = source_url(target.repository.clone(), resolved.commit.clone(), resolved.path.clone())
+        let cat_json: str = "["
+        for i in 0..candidates.len() {
+            if i > 0u64 { cat_json.push(",") }
+            cat_json.push(json_str(candidates[i]))
+        }
+        cat_json.push("]")
+        let _ = cat_json
+        return .Ok(GitHubPrepared {
+            kind_catalog: true,
+            catalog_url: url_out,
+            commit: resolved.commit.clone(),
+            candidates,
+            id: "".clone(),
+            source_json: "".clone(),
+            repository: target.repository.clone(),
+            files: [],
+            instructions: "".clone(),
+            skipped: [],
+            warnings_json: "[]".clone(),
+        })
+    }
+    let skipped: Vec<str> = []
+    let chosen: Vec<GhEntry> = []
+    for e in resolved.entries {
+        if !under(e.path.clone(), selected.clone()) || e.typ == "tree" { continue }
+        let relative: str = if selected.len() > 0u64 { e.path[selected.len() + 1u64..e.path.len()].clone() } else { e.path.clone() }
+        if excluded_import_path(relative.clone()) {
+            skipped.push(relative)
+            continue
+        }
+        if !safe_path(relative.clone()) { return .Err(problem(400u16, "Invalid file path")) }
+        if e.typ != "blob" || (e.mode != "100644" && e.mode != "100755") {
+            return .Err(problem(400u16, "Symlinks and submodules are not supported: ${relative}"))
+        }
+        let sz_opt: Option<u64> = e.size
+        if !is_sha40(e.sha.clone()) || sz_opt is .None || (sz_opt ?? 0u64) > GH_MAX_FILE_BYTES {
+            return .Err(problem(413u16, "File exceeds 2 MB or has invalid metadata: ${relative}"))
+        }
+        chosen.push(e.clone())
+    }
+    let total: u64 = 0u64
+    for e in chosen { total += e.size ?? 0u64 }
+    if chosen.len() == 0u64 || chosen.len() > GH_MAX_FILES || total > GH_MAX_BYTES {
+        return .Err(problem(413u16, "Imports are limited to 400 files and 8 MB per skill"))
+    }
+    let files: Vec<SkillFile> = []
+    for e in chosen {
+        let rem: u64 = gh_remaining(start_ms)
+        if rem == 0u64 { return .Err(problem(408u16, "GitHub import timed out or was cancelled")) }
+        let raw_url: str = "https://raw.githubusercontent.com/${target.repository}/${resolved.commit}/${encode_path(e.path.clone())}"
+        let headers: Vec<(str, str)> = []
+        let r: Result<OutboundResponse, str> = outbound_request("GET".clone(), raw_url, headers, .None, GH_MAX_FILE_BYTES + 1u64, rem)
+        let resp: OutboundResponse = match r {
+            .Ok(x) => x,
+            .Err(_) => {
+                if gh_remaining(start_ms) == 0u64 { return .Err(problem(408u16, "GitHub import timed out or was cancelled")) }
+                return .Err(problem(502u16, "GitHub import failed"))
+            }
+        }
+        if !(resp.status >= 200u16 && resp.status < 300u16) {
+            return .Err(problem(502u16, "Could not download a pinned GitHub file"))
+        }
+        let bytes: Vec<u8> = resp.bytes
+        if bytes.len() > GH_MAX_FILE_BYTES { return .Err(problem(413u16, "GitHub response exceeds import limits")) }
+        // Git LFS pointer check
+        let head_len: u64 = std.num.min(bytes.len(), 100u64)
+        let head_text: str = try { std.text.from_utf8_slice(bytes[0u64..head_len])? } catch { _ => "" }
+        if head_text.starts_with("version https://git-lfs.github.com/spec/v1") {
+            let tail: str = head_text[46u64..head_text.len()].clone()
+            if tail.starts_with("\n") || tail.starts_with("\r\n") {
+                return .Err(problem(400u16, "Git LFS files are not supported"))
+            }
+        }
+        // git blob hash: sha1("blob <len>\0" + bytes)
+        let header: str = "blob ${bytes.len()}\u{0}"
+        let blob_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        blob_buf.push_str(header)
+        blob_buf.push_bytes(bytes.view_of())
+        let hb: [u8; 20] = std.crypto.sha1(blob_buf.view_of())
+        let git_hash: str = std.enc.hex_str(hb)
+        if bytes.len() != (e.size ?? 0u64) || git_hash != e.sha {
+            return .Err(problem(502u16, "GitHub file does not match its pinned tree; Git LFS files are not supported"))
+        }
+        let relative: str = if selected.len() > 0u64 { e.path[selected.len() + 1u64..e.path.len()].clone() } else { e.path.clone() }
+        if has_embedded_secret_bytes(bytes.view_of()) {
+            return .Err(problem(400u16, "Possible embedded secret; import blocked: ${relative}"))
+        }
+        files.push(SkillFile {
+            path: relative,
+            content: base64_encode_std(bytes.view_of()),
+            sha256: sha256_hex(bytes.view_of()),
+            size: bytes.len(),
+            executable: e.mode == "100755",
+        })
+    }
+    let vf_res: Result<(), ApiErr> = try { validate_files(files.clone())?; .Ok(()) } catch { e => .Err(e) }
+    if vf_res is .Err(e) { return .Err(e) }
+    let instructions_raw: str = ""
+    for f in files {
+        if f.path == "SKILL.md" {
+            let fb_res: Result<Vec<u8>, ApiErr> = try { .Ok(base64_decode_std(f.content.clone())?) } catch { e => .Err(e) }
+            let fb: Vec<u8> = match fb_res { .Ok(x) => x, .Err(e) => return .Err(e) }
+            instructions_raw = try { std.text.from_utf8_slice(fb.view_of())? } catch { _ => "".clone() }
+        }
+    }
+    // Strict frontmatter parse for the skill id (import rejects malformed YAML).
+    let fm_obj: std.json.Value = std.json.Value.parse("{}") ?? std.json.Value.Null
+    let header_opt: Option<(str, str)> = split_frontmatter(instructions_raw)
+    if header_opt is .None { return .Err(problem(400u16, "Invalid SKILL.md YAML frontmatter")) }
+    let header: str = match header_opt { .Some(p) => p.0, .None => "".clone() }
+    match yaml_inspect(header) {
+        .Object { json: j, has_date: _ } => {
+            match parse_value(j) {
+                .Some(v) => fm_obj = v,
+                .None => return .Err(problem(400u16, "Invalid SKILL.md YAML frontmatter")),
+            }
+        }
+        _ => return .Err(problem(400u16, "Invalid SKILL.md YAML frontmatter")),
+    }
+    let id_opt: Option<str> = if fm_obj.get_view("name") is .Some(nv) { nv.as_str() } else { .None }
+    let id: str = match id_opt {
+        .Some(s) => s.clone(),
+        .None => return .Err(problem(400u16, "SKILL.md must declare a name")),
+    }
+    let audit: InspectResult = inspect_skill_package("00000000-0000-0000-0000-000000000000".clone(), id.clone(), files.clone())
+    if !audit.compatible {
+        let msg: str = "Invalid skill: "
+        for iss in audit.issues {
+            if iss.severity == "error" {
+                msg.push(iss.message)
+                msg.push(" ")
+            }
+        }
+        return .Err(problem(400u16, msg.trim().clone()))
+    }
+    let meta_res: Result<SkillMeta, ApiErr> = try { .Ok(metadata(id.clone(), files.clone())?) } catch { e => .Err(e) }
+    let meta: SkillMeta = match meta_res { .Ok(m) => m, .Err(e) => return .Err(e) }
+    if meta.kind != "skill" || meta.archived || meta.disabled || meta.replacement is .Some(_) || meta.members.len() > 0u64 {
+        return .Err(problem(400u16, "Imported skills cannot declare bundles, lifecycle controls or replacement targets"))
+    }
+    let src_url: str = source_url(target.repository.clone(), resolved.commit.clone(), selected.clone())
+    let source_json: str = "{\"type\":\"github\",\"repository\":${json_str(target.repository)},\"commit\":${json_str(resolved.commit)},\"path\":${json_str(selected)},\"url\":${json_str(src_url)}}"
+    .Ok(GitHubPrepared {
+        kind_catalog: false,
+        catalog_url: "".clone(),
+        commit: resolved.commit,
+        candidates: [],
+        id,
+        source_json,
+        repository: target.repository,
+        files,
+        instructions: instructions_raw,
+        skipped,
+        warnings_json: audit.issues_json,
+    })
+}
+
+pub fn prepare_github_import(url: str, path_opt: Option<str>) -> Result<GitHubPrepared, ApiErr> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, RecommendStore } {
+    let now: u64 = gh_now_ms()
+    if !RecommendStore.import_begin(now) {
+        return .Err(problem(429u16, "Import limit reached; try again shortly"))
+    }
+    defer { RecommendStore.import_end() }
+    let start_ms: u64 = gh_now_ms()
+    gh_prepare_inner(url, path_opt, start_ms)
+}
+
+fn str_array_json(items: Vec<str>) -> str {
+    let out: str = "["
+    for i in 0..items.len() {
+        if i > 0u64 { out.push(",") }
+        out.push(json_str(items[i]))
+    }
+    out.push("]")
+    out
+}
+
+fn existing_import_conflict(mut c: pg.Conn, id: str) -> Option<str> needs { std.sys.Net, std.sys.Poll } fails { ApiErr } {
+    let r: pg.QueryResult = db_query(mut c, "SELECT revision, kind, disabled, archived FROM skills WHERE id = $1", [p_text(id)])?
+    if r.rows.len() == 0u64 { return .None }
+    let kind: str = rt_text(r, 0u64, 1u64)
+    let disabled: bool = rt_bool(r, 0u64, 2u64)
+    let archived: bool = rt_bool(r, 0u64, 3u64)
+    if kind != "skill" || disabled || archived {
+        fail problem(409u16, "Existing entry is a bundle, disabled or archived; resolve that before importing")
+    }
+    .Some(rt_text(r, 0u64, 0u64))
+}
+
+pub fn github_preview_body(mut c: pg.Conn, body: view std.json.Value) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, RecommendStore } fails { ApiErr } {
+    if !body.is_object() { fail problem(400u16, "Invalid request") }
+    let url: str = match body.get_view("url") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => {
+                if s.len() < 1u64 || s.len() > 2048u64 { fail problem(400u16, "Invalid request") }
+                s.clone()
+            }
+            .None => fail problem(400u16, "Invalid request"),
+        },
+        .None => fail problem(400u16, "Invalid request"),
+    }
+    let path_opt: Option<str> = if body.get_view("path") is .Some(v) {
+        if v.is_null() { // strict schema: path optional string, null invalid
+            fail problem(400u16, "Invalid request")
+        }
+        match v.as_str() {
+            .Some(s) => {
+                if s.len() > 1000u64 { fail problem(400u16, "Invalid request") }
+                .Some(s.clone())
+            }
+            .None => fail problem(400u16, "Invalid request"),
+        }
+    } else { .None }
+    // strict(): reject unknown keys
+    let allowed: u64 = 1u64 + if path_opt is .Some(_) { 1u64 } else { 0u64 }
+    if body.len() != allowed { fail problem(400u16, "Invalid request") }
+    let prep: GitHubPrepared = match prepare_github_import(url, path_opt) {
+        .Ok(p) => p,
+        .Err(e) => fail e,
+    }
+    if prep.kind_catalog {
+        return "{\"kind\":\"catalog\",\"url\":${json_str(prep.catalog_url)},\"commit\":${json_str(prep.commit)},\"candidates\":${str_array_json(prep.candidates)}}"
+    }
+    let exp_rev: Option<str> = existing_import_conflict(mut c, prep.id.clone())?
+    let exp_json: str = match exp_rev { .Some(r) => json_str(r), .None => "null".clone() }
+    let files_list: str = files_list_json(prep.files.clone())
+    "{\"kind\":\"skill\",\"id\":${json_str(prep.id)},\"source\":${prep.source_json},\"files\":${files_list},\"instructions\":${json_str(prep.instructions)},\"skipped\":${str_array_json(prep.skipped)},\"warnings\":${prep.warnings_json},\"expectedRevision\":${exp_json}}"
+}
+
+pub fn github_publish_body(mut c: pg.Conn, p: Principal, body: view std.json.Value) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, RecommendStore } fails { ApiErr } {
+    if !body.is_object() { fail problem(400u16, "Invalid request") }
+    // strict keys: url, id, expectedRevision
+    let url: str = match body.get_view("url") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => {
+                if s.len() > 2048u64 { fail problem(400u16, "Invalid request") }
+                s.clone()
+            },
+            .None => fail problem(400u16, "Invalid request"),
+        },
+        .None => fail problem(400u16, "Invalid request"),
+    }
+    let id: str = match body.get_view("id") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => {
+                if s.len() > 80u64 { fail problem(400u16, "Invalid request") }
+                s.clone()
+            },
+            .None => fail problem(400u16, "Invalid request"),
+        },
+        .None => fail problem(400u16, "Invalid request"),
+    }
+    let exp_rev_opt: Option<str> = match body.get_view("expectedRevision") {
+        .Some(v) => {
+            if v.is_null() { .None } else {
+                match v.as_str() { .Some(s) => .Some(s.clone()), .None => fail problem(400u16, "Invalid request") }
+            }
+        }
+        .None => fail problem(400u16, "Invalid request"),
+    }
+    if body.len() != 3u64 { fail problem(400u16, "Invalid request") }
+    let target: GitHubTarget = match parse_github_url(url.clone()) { .Ok(t) => t, .Err(e) => fail e }
+    if target.kind != "tree" || target.segments.len() == 0u64 || !is_sha40(target.segments[0u64].clone()) {
+        fail problem(400u16, "Preview first; publishing requires a commit-pinned GitHub URL")
+    }
+    let prep: GitHubPrepared = match prepare_github_import(url, .None) {
+        .Ok(x) => x,
+        .Err(e) => fail e,
+    }
+    if prep.kind_catalog || prep.id != id {
+        fail problem(400u16, "Preview and imported skill do not match")
+    }
+    let _existing: Option<str> = existing_import_conflict(mut c, prep.id.clone())?
+    let msg: str = "Import ${prep.repository}@${prep.commit[0..12u64]}"
+    let res: PublishResult = publish(mut c, p, prep.id.clone(), prep.files.clone(), exp_rev_opt, msg, false, .Some(prep.source_json.clone()), .None)?
+    "{\"id\":${json_str(res.id)},\"revision\":${json_str(res.revision)},\"checksum\":${json_str(res.checksum)}}"
+}

@@ -1,0 +1,114 @@
+namespace skillbox_server
+
+fn ddl(mut c: pg.Conn, sql: str) needs { std.sys.Net, std.sys.Poll } fails { ApiErr } {
+    let _ = db_simple(mut c, sql)?
+    ()
+}
+
+fn backfill_harness_policy(mut c: pg.Conn) needs { std.sys.Net, std.sys.Poll } fails { ApiErr } {
+    let done: pg.QueryResult = db_query(mut c, "SELECT 1 FROM workspace_settings WHERE id='harness_policy_backfill'", [])?
+    if done.rows.len() > 0u64 { return }
+    let rows: pg.QueryResult = db_query(mut c,
+        "SELECT s.id,s.revision,r.metadata->'frontmatter' AS frontmatter FROM skills s JOIN revisions r ON r.id=s.revision WHERE s.compatibility='' AND s.harness_policy->>'mode'='any'",
+        [])?
+    for i in 0..rows.rows.len() {
+        let id: str = rt_text(rows, i, 0u64)
+        let revision: str = rt_text(rows, i, 1u64)
+        let fm_text: Option<str> = rt_opt_text(rows, i, 2u64)
+        if fm_text is .None { continue }
+        let parsed: Option<std.json.Value> = parse_value(fm_text ?? "")
+        if parsed is .None { continue }
+        let fm: std.json.Value = match parsed { .Some(v) => v, .None => continue }
+        if !fm.is_object() { continue }
+        let compat: str = try { compatibility_string(fm)? } catch { _ => continue }
+        let policy: str = try { declared_harnesses(fm)? } catch { _ => continue }
+        let mode_any: bool = policy == "{\"mode\":\"any\",\"products\":[]}"
+        if compat.len() == 0u64 && mode_any { continue }
+        let _ = db_exec(mut c,
+            "UPDATE skills SET compatibility=$1,harness_policy=$2::jsonb WHERE id=$3 AND revision=$4",
+            [p_text(compat), p_text(policy), p_text(id), p_text(revision)])?
+    }
+    let _ = db_exec(mut c,
+        "INSERT INTO workspace_settings(id,value) VALUES ('harness_policy_backfill','true'::jsonb) ON CONFLICT(id) DO NOTHING",
+        [])?
+}
+
+fn hash_legacy_json(raw: str) -> str {
+    // Bun.hash is WyHash v4 with seed 0 (64-bit, lowercase hex). Implemented in wyhash.blood.
+    wyhash_hex(raw)
+}
+
+pub fn migrate(mut c: pg.Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { ApiErr } {
+    ddl(mut c, "CREATE TABLE IF NOT EXISTS skills (id text PRIMARY KEY,title text NOT NULL,description text NOT NULL,tags jsonb NOT NULL DEFAULT '[]',revision text NOT NULL,search_text text NOT NULL,updated_at timestamptz NOT NULL DEFAULT now())")?
+    ddl(mut c, "ALTER TABLE skills ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT 'skill', ADD COLUMN IF NOT EXISTS members jsonb NOT NULL DEFAULT '[]', ADD COLUMN IF NOT EXISTS archived boolean NOT NULL DEFAULT false, ADD COLUMN IF NOT EXISTS replacement text")?
+    ddl(mut c, "ALTER TABLE skills ADD COLUMN IF NOT EXISTS disabled boolean NOT NULL DEFAULT false")?
+    ddl(mut c, "ALTER TABLE skills ADD COLUMN IF NOT EXISTS icon jsonb")?
+    ddl(mut c, "CREATE TABLE IF NOT EXISTS revisions (id text PRIMARY KEY,skill_id text NOT NULL REFERENCES skills(id),metadata jsonb NOT NULL,files jsonb NOT NULL,checksum text NOT NULL,message text NOT NULL,author text NOT NULL,created_at timestamptz NOT NULL DEFAULT now())")?
+    ddl(mut c, "ALTER TABLE revisions ADD COLUMN IF NOT EXISTS source jsonb")?
+    ddl(mut c, "CREATE INDEX IF NOT EXISTS revisions_skill_idx ON revisions(skill_id)")?
+    ddl(mut c, "CREATE INDEX IF NOT EXISTS skills_search_idx ON skills USING gin(to_tsvector('english',search_text))")?
+    ddl(mut c, "CREATE TABLE IF NOT EXISTS clients (id text PRIMARY KEY,name text NOT NULL,token_hash text NOT NULL UNIQUE,role text NOT NULL DEFAULT 'reader',all_skills boolean NOT NULL DEFAULT false,skill_ids jsonb NOT NULL DEFAULT '[]',active boolean NOT NULL DEFAULT true,created_at timestamptz NOT NULL DEFAULT now())")?
+    ddl(mut c, "CREATE TABLE IF NOT EXISTS profiles (id text PRIMARY KEY,name text NOT NULL,all_skills boolean NOT NULL DEFAULT false,skill_ids jsonb NOT NULL DEFAULT '[]',permissions jsonb NOT NULL,version text NOT NULL DEFAULT gen_random_uuid()::text)")?
+    ddl(mut c, "ALTER TABLE clients ADD COLUMN IF NOT EXISTS profile_id text REFERENCES profiles(id)")?
+    // Equivalent legacy grants share a profile. Tokens and client identity never change.
+    let _ = db_simple(mut c, "BEGIN")?
+    let legacy: pg.QueryResult = db_query(mut c,
+        "SELECT id,name,role,all_skills,skill_ids::text FROM clients WHERE profile_id IS NULL ORDER BY created_at,id FOR UPDATE",
+        [])?
+    for i in 0..legacy.rows.len() {
+        let c_id: str = rt_text(legacy, i, 0u64)
+        let c_name: str = rt_text(legacy, i, 1u64)
+        let role: str = rt_text(legacy, i, 2u64)
+        let all_skills: bool = rt_bool(legacy, i, 3u64)
+        let raw_ids: str = rt_text(legacy, i, 4u64)
+        let grants: Vec<str> = parse_string_array(raw_ids, 10000u64)
+        grants.sort()
+        let role_writer: bool = role == "writer"
+        let permissions: str = if role_writer {
+            "{\"create\":true,\"update\":true,\"delete\":false,\"propose\":false}"
+        } else {
+            "{\"create\":false,\"update\":false,\"delete\":false,\"propose\":false}"
+        }
+        let grants_json: str = str_list_json(grants)
+        let key_json: str = "[${json_bool(all_skills)},${grants_json},${permissions}]"
+        let profile_id: str = "legacy-${hash_legacy_json(key_json)}"
+        let pname: str = if all_skills {
+            if role_writer { "Library editors" } else { "Library readers" }
+        } else { c_name.clone() }
+        let _ = db_exec(mut c,
+            "INSERT INTO profiles (id,name,all_skills,skill_ids,permissions) VALUES ($1,$2,$3,$4::jsonb,$5::jsonb) ON CONFLICT (id) DO NOTHING",
+            [p_text(profile_id.clone()), p_text(pname), p_text(if all_skills { "true" } else { "false" }), p_text(grants_json), p_text(permissions)])?
+        let _ = db_exec(mut c, "UPDATE clients SET profile_id=$1 WHERE id=$2", [p_text(profile_id), p_text(c_id)])?
+    }
+    let _ = db_simple(mut c, "COMMIT")?
+    ddl(mut c, "ALTER TABLE clients ALTER COLUMN profile_id SET NOT NULL")?
+    ddl(mut c, "CREATE TABLE IF NOT EXISTS proposals (id text PRIMARY KEY,skill_id text NOT NULL,client_id text NOT NULL,client_name text NOT NULL,expected_revision text NOT NULL,files jsonb NOT NULL,message text NOT NULL,status text NOT NULL DEFAULT 'pending',created_at timestamptz NOT NULL DEFAULT now(),reviewed_at timestamptz,reviewer text,published_revision text)")?
+    ddl(mut c, "CREATE TABLE IF NOT EXISTS sessions (hash text PRIMARY KEY,expires_at timestamptz NOT NULL)")?
+    ddl(mut c, "CREATE TABLE IF NOT EXISTS events (id text PRIMARY KEY,client_id text NOT NULL,client_name text NOT NULL,operation text NOT NULL,skill_id text,created_at timestamptz NOT NULL DEFAULT now())")?
+    ddl(mut c, "CREATE INDEX IF NOT EXISTS events_skill_access_idx ON events(skill_id, created_at DESC) WHERE operation IN ('load', 'read_file', 'bundle')")?
+    ddl(mut c, "ALTER TABLE events ADD COLUMN IF NOT EXISTS context jsonb NOT NULL DEFAULT '{}'")?
+    ddl(mut c, "CREATE TABLE IF NOT EXISTS workspace_settings (id text PRIMARY KEY, value jsonb NOT NULL)")?
+    ddl(mut c, "ALTER TABLE skills ADD COLUMN IF NOT EXISTS package_metrics jsonb")?
+    let unmeasured: pg.QueryResult = db_query(mut c,
+        "SELECT s.id,s.revision,r.files::text FROM skills s JOIN revisions r ON r.id=s.revision WHERE s.package_metrics IS NULL",
+        [])?
+    for i in 0..unmeasured.rows.len() {
+        let sid: str = rt_text(unmeasured, i, 0u64)
+        let rev: str = rt_text(unmeasured, i, 1u64)
+        let raw_files: str = rt_text(unmeasured, i, 2u64)
+        let files: Vec<SkillFile> = files_from_json(raw_files)
+        let (chars, pbytes, fcount, ecount) = package_metrics(files)
+        let metrics_json: str = "{\"characters\":${chars},\"packageBytes\":${pbytes},\"fileCount\":${fcount},\"entryCharacters\":${ecount}}"
+        let _ = db_exec(mut c,
+            "UPDATE skills SET package_metrics=$1::jsonb WHERE id=$2 AND revision=$3",
+            [p_text(metrics_json), p_text(sid), p_text(rev)])?
+    }
+    ddl(mut c, "ALTER TABLE skills ADD COLUMN IF NOT EXISTS reference_id text NOT NULL DEFAULT gen_random_uuid()::text")?
+    ddl(mut c, "CREATE UNIQUE INDEX IF NOT EXISTS skills_reference_id_idx ON skills(reference_id)")?
+    ddl(mut c, "ALTER TABLE skills ADD COLUMN IF NOT EXISTS compatibility text NOT NULL DEFAULT ''")?
+    ddl(mut c, "ALTER TABLE skills ADD COLUMN IF NOT EXISTS harness_policy jsonb NOT NULL DEFAULT '{\"mode\":\"any\",\"products\":[]}'::jsonb")?
+    ddl(mut c, "CREATE INDEX IF NOT EXISTS events_client_connect_idx ON events(client_id, created_at DESC) WHERE operation = 'connect'")?
+    backfill_harness_policy(mut c)?
+    ddl(mut c, "ALTER TABLE profiles ADD COLUMN IF NOT EXISTS default_harness text")?
+    ()
+}

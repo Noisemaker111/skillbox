@@ -165,7 +165,7 @@ pub fn files_json_full(files: Vec<SkillFile>) -> str {
     out
 }
 
-fn catalog_filter(p: Principal) -> Option<(str, Vec<str>)> {
+pub fn catalog_filter(p: Principal) -> Option<(str, Vec<str>)> {
     if p.ctx_source == "web" { return .None }
     let h: Option<str> = normalize_harness(p.ctx_harness)
     if h is .None { return .None }
@@ -186,7 +186,7 @@ fn append_in_params(mut sql: str, mut params: Vec<pg.Param>, values: Vec<str>) {
     }
 }
 
-fn harness_visible_sql(tokens: Vec<str>, mut params: Vec<pg.Param>) -> str {
+pub fn harness_visible_sql(tokens: Vec<str>, mut params: Vec<pg.Param>) -> str {
     let sql: str = "(harness_policy->>'mode' = 'any' OR EXISTS (SELECT 1 FROM jsonb_array_elements_text(harness_policy->'products') AS product WHERE product IN ("
     for i in 0..tokens.len() {
         if i > 0u64 { sql.push(",") }

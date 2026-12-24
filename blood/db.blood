@@ -1,8 +1,16 @@
 namespace skillbox_server
 
+/// postgres.js (Bun) defaults to no TLS when sslmode is absent; mirror that for pg.
+pub fn normalize_db_url(url: str) -> str {
+    if url.contains("sslmode=") { return url.clone() }
+    if url.contains("?") { return "${url}&sslmode=disable" }
+    "${url}?sslmode=disable"
+}
+
 pub fn db_open(url: str) -> pg.Conn needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { ApiErr } {
+    let normalized: str = normalize_db_url(url)
     let cfg: pg.Config = try {
-        pg.Config.from_url(url)?
+        pg.Config.from_url(normalized)?
     } catch {
         _ => fail ApiErr.Internal,
     }

@@ -1,0 +1,53 @@
+namespace skillbox_server
+
+pub struct OutboundResponse {
+    pub status: u16,
+    pub body: str,
+    pub bytes: Vec<u8>,
+    pub content_length: Option<str>,
+    pub retry_after: Option<str>,
+    pub mcp_session_id: Option<str>,
+    pub www_authenticate: Option<str>,
+}
+
+/// One outbound HTTPS request (no redirects, fail-closed TLS policy).
+pub fn outbound_request(method: str, url: str, headers: Vec<(str, str)>, body: Option<str>, max_bytes: u64, total_ms: u64) -> Result<OutboundResponse, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let base: http.ClientRequest = if method == "POST" { http.ClientRequest.post(url) } else { http.ClientRequest.get(url) }
+    let with_body: http.ClientRequest = match body {
+        .Some(b) => base.with_text_body(b.clone()),
+        .None => base,
+    }
+    let timeout_ms: u64 = if total_ms == 0u64 { 60_000u64 } else { total_ms }
+    let options: http.RequestOptions = http.RequestOptions {
+        headers: headers.clone(),
+        timeout: .Some(http.ClientTimeout { connect_ms: timeout_ms, headers_ms: timeout_ms, total_ms: timeout_ms, idle_ms: timeout_ms }),
+        max_response_bytes: .Some(max_bytes),
+        bearer: .None,
+    }
+    let built: Result<http.ClientRequest, str> = try {
+        .Ok(with_body.with_options(options)?)
+    } catch { _ => .Err("Invalid header".clone()) }
+    let req: http.ClientRequest = match built { .Ok(r) => r, .Err(e) => return .Err(e) }
+    let cfg: http.ClientFetchConfig = http.ClientFetchConfig.default()
+    let resp_opt: Option<http.ClientResponse> = try {
+        provide { http.DnsLookup, http.ClientFetch(cfg) } {
+            .Some(http.Client.execute(req)?)
+        }
+    } catch { _ => .None }
+    match resp_opt {
+        .None => .Err("request failed".clone()),
+        .Some(resp) => {
+            let raw: Vec<u8> = resp.body.clone()
+            let text: str = try { std.text.from_utf8_slice(raw.view_of())? } catch { _ => "".clone() }
+            .Ok(OutboundResponse {
+                status: resp.status,
+                body: text,
+                bytes: raw,
+                content_length: resp.header("content-length"),
+                retry_after: resp.header("retry-after"),
+                mcp_session_id: resp.header("mcp-session-id"),
+                www_authenticate: resp.header("www-authenticate"),
+            })
+        }
+    }
+}

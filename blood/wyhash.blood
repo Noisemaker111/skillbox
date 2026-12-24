@@ -1,0 +1,128 @@
+namespace skillbox_server
+
+const WY_S0: u64 = 0xa0761d6478bd642f
+const WY_S1: u64 = 0xe7037ed1a0b428db
+const WY_S2: u64 = 0x8ebc6af09c88c6e3
+const WY_S3: u64 = 0x589965cc75374cc3
+
+@overflow(wrap)
+fn wy_rd8(b: [u8], o: u64) -> u64 {
+    let v: u64 = 0u64
+    v |= b[o].to_u64()
+    v |= b[o + 1u64].to_u64() << 8u64
+    v |= b[o + 2u64].to_u64() << 16u64
+    v |= b[o + 3u64].to_u64() << 24u64
+    v |= b[o + 4u64].to_u64() << 32u64
+    v |= b[o + 5u64].to_u64() << 40u64
+    v |= b[o + 6u64].to_u64() << 48u64
+    v |= b[o + 7u64].to_u64() << 56u64
+    v
+}
+
+@overflow(wrap)
+fn wy_rd4(b: [u8], o: u64) -> u64 {
+    let v: u64 = 0u64
+    v |= b[o].to_u64()
+    v |= b[o + 1u64].to_u64() << 8u64
+    v |= b[o + 2u64].to_u64() << 16u64
+    v |= b[o + 3u64].to_u64() << 24u64
+    v
+}
+
+@overflow(wrap)
+fn wy_mul_lo_hi(a: u64, b: u64) -> (u64, u64) {
+    let a0: u64 = a & 0xffffffffu64
+    let a1: u64 = a >> 32u64
+    let b0: u64 = b & 0xffffffffu64
+    let b1: u64 = b >> 32u64
+    let p0: u64 = a0 * b0
+    let p1: u64 = a1 * b0
+    let p2: u64 = a0 * b1
+    let p3: u64 = a1 * b1
+    let mid: u64 = (p0 >> 32u64) + (p1 & 0xffffffffu64) + (p2 & 0xffffffffu64)
+    let lo: u64 = (p0 & 0xffffffffu64) | (mid << 32u64)
+    let hi: u64 = p3 + (p1 >> 32u64) + (p2 >> 32u64) + (mid >> 32u64)
+    (lo, hi)
+}
+
+@overflow(wrap)
+fn wy_mum(a: u64, b: u64) -> u64 {
+    let (lo, hi) = wy_mul_lo_hi(a, b)
+    lo ^ hi
+}
+
+@overflow(wrap)
+fn wy_mix(a: u64, b: u64) -> u64 {
+    wy_mum(a, b)
+}
+
+/// WyHash v4, seed 0 (Bun.hash for a string).
+@overflow(wrap)
+pub fn wyhash(data: [u8]) -> u64 {
+    let n: u64 = data.len()
+    let seed: u64 = 0u64 ^ wy_mix(0u64 ^ WY_S0, WY_S1)
+    let a: u64 = 0u64
+    let bb: u64 = 0u64
+    if n <= 16u64 {
+        if n >= 4u64 {
+            let lanchor: u64 = (n >> 3u64) << 2u64
+            a = (wy_rd4(data, 0u64) << 32u64) | wy_rd4(data, lanchor)
+            bb = (wy_rd4(data, n - 4u64) << 32u64) | wy_rd4(data, n - 4u64 - lanchor)
+        } else if n > 0u64 {
+            a = (data[0u64].to_u64() << 16u64) | (data[n >> 1u64].to_u64() << 8u64) | data[n - 1u64].to_u64()
+            bb = 0u64
+        } else {
+            a = 0u64
+            bb = 0u64
+        }
+    } else {
+        let p: u64 = 0u64
+        let i: u64 = n
+        let s: u64 = seed
+        if i > 48u64 {
+            let see1: u64 = s
+            let see2: u64 = s
+            while true {
+                s = wy_mix(wy_rd8(data, p) ^ WY_S1, wy_rd8(data, p + 8u64) ^ s)
+                see1 = wy_mix(wy_rd8(data, p + 16u64) ^ WY_S2, wy_rd8(data, p + 24u64) ^ see1)
+                see2 = wy_mix(wy_rd8(data, p + 32u64) ^ WY_S3, wy_rd8(data, p + 40u64) ^ see2)
+                p += 48u64
+                i -= 48u64
+                if i <= 48u64 { break }
+            }
+            s ^= see1 ^ see2
+        }
+        while i > 16u64 {
+            s = wy_mix(wy_rd8(data, p) ^ WY_S1, wy_rd8(data, p + 8u64) ^ s)
+            i -= 16u64
+            p += 16u64
+        }
+        a = wy_rd8(data, p + i - 16u64)
+        bb = wy_rd8(data, p + i - 8u64)
+        let ai: u64 = a ^ WY_S1
+        let bi: u64 = bb ^ s
+        let (lo, hi) = wy_mul_lo_hi(ai, bi)
+        return wy_mix(lo ^ WY_S0 ^ n, hi ^ WY_S1)
+    }
+    let ai: u64 = a ^ WY_S1
+    let bi: u64 = bb ^ seed
+    let (lo, hi) = wy_mul_lo_hi(ai, bi)
+    wy_mix(lo ^ WY_S0 ^ n, hi ^ WY_S1)
+}
+
+const WY_HEX: str = "0123456789abcdef"
+
+pub fn wyhash_hex(s: str) -> str {
+    let h: u64 = wyhash(s)
+    let full: str = ""
+    let i: u64 = 16u64
+    while i > 0u64 {
+        i -= 1u64
+        let nib: u64 = (h >> (i * 4u64)) & 15u64
+        full.push(WY_HEX[nib..nib + 1u64])
+    }
+    // JS Number.prototype.toString(16) omits leading zeroes.
+    let start: u64 = 0u64
+    while start + 1u64 < 16u64 && full.byte(start) == '0' { start += 1u64 }
+    full[start..16u64].clone()
+}

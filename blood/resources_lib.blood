@@ -1,0 +1,232 @@
+namespace skillbox_server
+
+pub struct ActiveSkill {
+    pub reference_id: str,
+    pub id: str,
+    pub revision_id: str,
+    pub files_json: str,
+}
+
+pub struct PageSkills {
+    pub manifests: Vec<ManifestData>,
+    pub next_cursor: Option<str>,
+}
+
+fn unavailable() -> ApiErr {
+    problem(404u16, "Skill resource not found")
+}
+
+pub fn active_revision(mut c: pg.Conn, p: Principal, id_in: str) -> ActiveSkill needs { std.sys.Net, std.sys.Poll } fails { ApiErr } {
+    let id: str = resolve_reference_id(mut c, id_in)?
+    if !can_read(mut c, p, id.clone())? { fail unavailable() }
+    let r: pg.QueryResult = db_query(mut c,
+        "SELECT s.reference_id, s.id, r.id, r.files::text FROM skills s JOIN revisions r ON r.id = s.revision AND r.skill_id = s.id WHERE s.id = $1 AND s.kind = 'skill' AND s.disabled = false AND s.archived = false",
+        [p_text(id)])?
+    if r.rows.len() == 0u64 { fail unavailable() }
+    ActiveSkill {
+        reference_id: rt_text(r, 0u64, 0u64),
+        id: rt_text(r, 0u64, 1u64),
+        revision_id: rt_text(r, 0u64, 2u64),
+        files_json: rt_text(r, 0u64, 3u64),
+    }
+}
+
+pub fn manifest_for_data(mut c: pg.Conn, p: Principal, id_in: str) -> Result<ManifestData, ApiErr> needs { std.sys.Net, std.sys.Poll } {
+    let row: ActiveSkill = try { active_revision(mut c, p, id_in)? } catch { e => return .Err(e) }
+    let files: Vec<SkillFile> = files_from_json(row.files_json)
+    let insp: InspectResult = inspect_skill_package(row.reference_id, row.id, files)
+    match insp.manifest {
+        .Some(m) => .Ok(m),
+        .None => .Err(problem(422u16, "Skill is not compatible; run the compatibility audit")),
+    }
+}
+
+pub fn manifest_for_body(mut c: pg.Conn, p: Principal, id_in: str) -> str needs { std.sys.Net, std.sys.Poll } fails { ApiErr } {
+    let row: ActiveSkill = active_revision(mut c, p, id_in)?
+    let files: Vec<SkillFile> = files_from_json(row.files_json)
+    let insp: InspectResult = inspect_skill_package(row.reference_id, row.id, files)
+    let m: ManifestData = match insp.manifest {
+        .Some(x) => x,
+        .None => fail problem(422u16, "Skill is not compatible; run the compatibility audit"),
+    }
+    "{\"skill\":${m.json},\"revision\":${json_str(row.revision_id)},\"warnings\":${insp.issues_json}}"
+}
+
+fn parse_cursor(cursor: str) -> Option<u64> {
+    if !cursor.starts_with("v1:") { return .None }
+    let rest: str = cursor[3u64..cursor.len()].clone()
+    let n: u64 = rest.len()
+    if n == 0u64 || n > 9u64 { return .None }
+    if n > 1u64 && rest.byte(0u64) == '0' { return .None }
+    for i in 0..n {
+        let b: u8 = rest.byte(i)
+        if b < '0' || b > '9' { return .None }
+    }
+    let v: u64 = try { std.num.parse_u64(rest)? } catch { _ => return .None }
+    .Some(v)
+}
+
+fn append_in(mut sql: str, mut params: Vec<pg.Param>, values: Vec<str>) {
+    for i in 0..values.len() {
+        if i > 0u64 { sql.push(",") }
+        let idx: u64 = params.len() + 1u64
+        sql.push("$")
+        sql.push("${idx}")
+        params.push(p_text(values[i]))
+    }
+}
+
+pub fn manifest_page(mut c: pg.Conn, p: Principal, cursor: Option<str>) -> PageSkills needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { ApiErr } {
+    let offset: u64 = 0u64
+    if cursor is .Some(cur) {
+        let parsed: Option<u64> = parse_cursor(cur)
+        match parsed {
+            .Some(v) => { offset = v }
+            .None => fail problem(400u16, "Invalid resource cursor"),
+        }
+    }
+    let zero: Vec<ManifestData> = []
+    let has_grant_filter: bool = !(p.role == "admin" || p.all_skills)
+    let ids: Vec<str> = []
+    if has_grant_filter {
+        ids = authorized_ids(mut c, p)?
+        if ids.len() == 0u64 {
+            let _ = record_event(mut c, p, "browse", .None, "")?
+            return PageSkills { manifests: zero, next_cursor: .None }
+        }
+    }
+    let params: Vec<pg.Param> = []
+    let sql: str = "SELECT s.reference_id, s.id, r.id, r.files::text FROM skills s JOIN revisions r ON r.id = s.revision AND r.skill_id = s.id WHERE "
+    if has_grant_filter {
+        sql.push("s.id IN (")
+        append_in(mut sql, mut params, ids)
+        sql.push(") AND ")
+    }
+    sql.push("s.kind = 'skill' AND s.disabled = false AND s.archived = false ORDER BY s.id LIMIT 26 OFFSET $")
+    params.push(p_text("${offset}"))
+    sql.push("${params.len()}")
+    let rows: pg.QueryResult = db_query(mut c, sql, params.view_of())?
+    let out: Vec<ManifestData> = []
+    let limit: u64 = if rows.rows.len() > 25u64 { 25u64 } else { rows.rows.len() }
+    for i in 0..limit {
+        let ref_id: str = rt_text(rows, i, 0u64)
+        let sid: str = rt_text(rows, i, 1u64)
+        let files_json: str = rt_text(rows, i, 3u64)
+        let files: Vec<SkillFile> = files_from_json(files_json)
+        let insp: InspectResult = inspect_skill_package(ref_id, sid, files)
+        match insp.manifest {
+            .Some(m) => out.push(m),
+            .None => {}
+        }
+    }
+    let _ = record_event(mut c, p, "browse", .None, "")?
+    let next_cur: Option<str> = if rows.rows.len() > 25u64 { .Some("v1:${offset + 25u64}") } else { .None }
+    PageSkills { manifests: out, next_cursor: next_cur }
+}
+
+pub fn manifest_by_uri(mut c: pg.Conn, p: Principal, uri: str) -> Result<ManifestData, ApiErr> needs { std.sys.Net, std.sys.Poll } {
+    let parsed: Option<SkillUri> = parse_skill_resource_uri(uri.clone())
+    if parsed is .None { return .Err(unavailable()) }
+    let address: SkillUri = match parsed { .Some(a) => a, .None => return .Err(unavailable()) }
+    if address.path != "SKILL.md" { return .Err(unavailable()) }
+    let res: Result<ManifestData, ApiErr> = manifest_for_data(mut c, p, address.reference_id.clone())
+    match res {
+        .Ok(m) => {
+            if m.uri != uri { return .Err(unavailable()) }
+            .Ok(m)
+        }
+        .Err(e) => .Err(e),
+    }
+}
+
+fn mime_for_path(path: str) -> str {
+    let n: u64 = path.len()
+    let i: u64 = n
+    let dot: u64 = n
+    while i > 0u64 {
+        i -= 1u64
+        let b: u8 = path.byte(i)
+        if b == '.' { dot = i; break }
+        if b == '/' { break }
+    }
+    let ext: str = if dot < n { lower_ascii(path[dot + 1u64..n]) } else { "" }
+    if ext == "md" || ext == "markdown" { return "text/markdown" }
+    if ext == "txt" { return "text/plain" }
+    if ext == "json" { return "application/json" }
+    if ext == "js" || ext == "mjs" || ext == "cjs" { return "text/javascript" }
+    if ext == "ts" { return "text/plain" }
+    if ext == "sh" || ext == "bash" { return "text/x-shellscript" }
+    if ext == "html" { return "text/html" }
+    if ext == "css" { return "text/css" }
+    if ext == "yml" || ext == "yaml" { return "text/yaml" }
+    if ext == "xml" { return "application/xml" }
+    if ext == "svg" { return "image/svg+xml" }
+    if ext == "png" { return "image/png" }
+    if ext == "jpg" || ext == "jpeg" { return "image/jpeg" }
+    if ext == "gif" { return "image/gif" }
+    if ext == "webp" { return "image/webp" }
+    if ext == "pdf" { return "application/pdf" }
+    if ext == "bin" { return "application/octet-stream" }
+    "application/octet-stream"
+}
+
+pub fn read_resource_body(mut c: pg.Conn, p: Principal, uri: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { ApiErr } {
+    let parsed: Option<SkillUri> = parse_skill_resource_uri(uri.clone())
+    if parsed is .None { fail unavailable() }
+    let address: SkillUri = match parsed { .Some(a) => a, .None => fail unavailable() }
+    let row: ActiveSkill = active_revision(mut c, p.clone(), address.reference_id)?
+    if row.id != address.name { fail unavailable() }
+    let files: Vec<SkillFile> = files_from_json(row.files_json)
+    let insp: InspectResult = inspect_skill_package(row.reference_id, row.id.clone(), files.clone())
+    if insp.manifest is .None { fail unavailable() }
+    let found: Option<SkillFile> = .None
+    for f in files { if f.path == address.path { found = .Some(f.clone()) } }
+    let file: SkillFile = match found { .Some(f) => f, .None => fail unavailable() }
+    let verified: Option<Vec<u8>> = verified_file_bytes(file.clone())
+    if verified is .None { fail ApiErr.Internal }
+    let bytes: Vec<u8> = verified ?? []
+    let mime: str = mime_for_path(file.path.clone())
+    let content_json: str = if utf8_strict(bytes.view_of()) is .Some(text) {
+        let has_nul: bool = false
+        for b in bytes { if b == 0u8 { has_nul = true } }
+        if has_nul {
+            "{\"uri\":${json_str(uri)},\"mimeType\":${json_str(mime)},\"blob\":${json_str(base64_encode_std(bytes.view_of()))}}"
+        } else {
+            "{\"uri\":${json_str(uri)},\"mimeType\":${json_str(mime)},\"text\":${json_str(text)}}"
+        }
+    } else {
+        "{\"uri\":${json_str(uri)},\"mimeType\":${json_str(mime)},\"blob\":${json_str(base64_encode_std(bytes.view_of()))}}"
+    }
+    let extra: str = ",\"revision\":${json_str(row.revision_id)},\"path\":${json_str(file.path)},\"purpose\":\"MCP resource read (not skill activation)\""
+    let _ = record_event(mut c, p, "read_file", .Some(row.id.clone()), extra)?
+    "{\"contents\":[${content_json}]}"
+}
+
+pub fn compatibility_page_body(mut c: pg.Conn, p: Principal, offset: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { ApiErr } {
+    if p.role != "admin" { fail problem(403u16, "Administrator access required") }
+    let body: str = search(mut c, p.clone(), "", .Some(25u64), offset, true, true, ["skill".clone()], false)?
+    let page: std.json.Value = match parse_value(body) { .Some(v) => v, .None => fail ApiErr.Internal }
+    let items_json: str = "["
+    let first: bool = true
+    if page.get_view("items") is .Some(items) && items.is_array() {
+        for i in 0..items.len() {
+            if items.at_view(i) is .Some(item) {
+                let id: str = value_str(item, "id") ?? ""
+                let ref_id: str = value_str(item, "referenceId") ?? ""
+                let rev_in: str = value_str(item, "revision") ?? ""
+                let archived: bool = value_bool(item, "archived") ?? false
+                let disabled: bool = value_bool(item, "disabled") ?? false
+                let rev: RevisionRow = revision_for(mut c, p.clone(), id.clone(), .Some(rev_in))?
+                let files: Vec<SkillFile> = files_from_json(rev.files_json)
+                let insp: InspectResult = inspect_skill_package(ref_id.clone(), id.clone(), files)
+                if !first { items_json.push(",") }
+                first = false
+                items_json.push("{\"id\":${json_str(id)},\"referenceId\":${json_str(ref_id)},\"revision\":${json_str(rev.id)},\"archived\":${json_bool(archived)},\"disabled\":${json_bool(disabled)},\"compatible\":${json_bool(insp.compatible)},\"issues\":${insp.issues_json}}")
+            }
+        }
+    }
+    items_json.push("]")
+    let has_more: bool = if page.get_view("hasMore") is .Some(x) && x.as_bool() is .Some(b) { b } else { false }
+    let next_offset: str = if page.get_view("nextOffset") is .Some(x) && x.as_u64() is .Some(n) { "${n}" } else { "null" }
+    "{\"items\":${items_json},\"hasMore\":${json_bool(has_more)},\"nextOffset\":${next_offset}}"
+}

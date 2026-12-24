@@ -1,0 +1,102 @@
+namespace skillbox_server
+
+/// Shareable read-only configuration captured before worker shards start.
+/// std.sys.Env itself is not shareable, so request handlers read this snapshot instead.
+pub shareable service AppConfig {
+    fn get(name: str) -> Option<str>;
+}
+
+pub layer AppConfigFrom(values: std.sys.EnvMap): AppConfig {
+    fn get(name: str) -> Option<str> {
+        values.get(name)
+    }
+}
+
+pub fn app_env(name: str) -> Option<str> needs { AppConfig } {
+    AppConfig.get(name)
+}
+
+fn read_secret_file_env(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path: Option<str> = std.sys.Env.var("${name}_FILE")
+    if path is .None { return .None }
+    let p: str = match path { .Some(x) => x, .None => return .None }
+    let exists: bool = try { std.sys.Fs.exists(p.clone())? } catch { _ => false }
+    if !exists { return .None }
+    let bytes: Vec<u8> = try { std.sys.Fs.read(p)? } catch { _ => return .None }
+    if bytes.len() > 4096u64 { return .None }
+    let text: str = try { std.text.from_utf8_slice(bytes.view_of())? } catch { _ => return .None }
+    let trimmed: str = text.trim()
+    if trimmed.len() == 0u64 { return .None }
+    .Some(trimmed.clone())
+}
+
+fn read_secret_file_app(name: str) -> Option<str> needs { AppConfig, std.sys.Fs } {
+    let path: Option<str> = app_env("${name}_FILE")
+    if path is .None { return .None }
+    let p: str = match path { .Some(x) => x, .None => return .None }
+    let exists: bool = try { std.sys.Fs.exists(p.clone())? } catch { _ => false }
+    if !exists { return .None }
+    let bytes: Vec<u8> = try { std.sys.Fs.read(p)? } catch { _ => return .None }
+    if bytes.len() > 4096u64 { return .None }
+    let text: str = try { std.text.from_utf8_slice(bytes.view_of())? } catch { _ => return .None }
+    let trimmed: str = text.trim()
+    if trimmed.len() == 0u64 { return .None }
+    .Some(trimmed.clone())
+}
+
+pub fn startup_check() -> Result<(), str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("SKILLBOX_ADMIN_TOKEN_FILE") is .Some(_) && std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") is .Some(_) {
+        return .Err("Set either SKILLBOX_ADMIN_TOKEN or SKILLBOX_ADMIN_TOKEN_FILE, not both".clone())
+    }
+    let token: Option<str> = if std.sys.Env.var("SKILLBOX_ADMIN_TOKEN_FILE") is .Some(_) {
+        read_secret_file_env("SKILLBOX_ADMIN_TOKEN")
+    } else {
+        std.sys.Env.var("SKILLBOX_ADMIN_TOKEN")
+    };
+    if std.sys.Env.var("SKILLBOX_ADMIN_TOKEN_FILE") is .Some(_) && token is .None {
+        return .Err("Cannot read SKILLBOX_ADMIN_TOKEN_FILE".clone())
+    }
+    if std.sys.Env.var("DATABASE_URL_FILE") is .Some(_) && std.sys.Env.var("DATABASE_URL") is .Some(_) {
+        return .Err("Set either DATABASE_URL or DATABASE_URL_FILE, not both".clone())
+    }
+    if std.sys.Env.var("DATABASE_URL_FILE") is .Some(_) && read_secret_file_env("DATABASE_URL") is .None {
+        return .Err("Cannot read DATABASE_URL_FILE".clone())
+    }
+    match token {
+        .Some(t) => {
+            if t.len() < 32u64 {
+                return .Err("Set SKILLBOX_ADMIN_TOKEN to at least 32 random characters".clone())
+            }
+        }
+        .None => {
+            return .Err("Set SKILLBOX_ADMIN_TOKEN to at least 32 random characters".clone())
+        }
+    }
+    .Ok(())
+}
+
+/// Request-time token resolution matching loadRuntimeSecrets(): env var or mounted `_FILE`.
+pub fn admin_token_value() -> str needs { AppConfig, std.sys.Fs } {
+    if app_env("SKILLBOX_ADMIN_TOKEN_FILE") is .Some(_) {
+        if app_env("SKILLBOX_ADMIN_TOKEN") is .Some(_) { return "" }
+        return read_secret_file_app("SKILLBOX_ADMIN_TOKEN") ?? ""
+    }
+    app_env("SKILLBOX_ADMIN_TOKEN") ?? ""
+}
+
+pub fn database_url_value() -> str needs { AppConfig, std.sys.Fs } {
+    if app_env("DATABASE_URL_FILE") is .Some(_) {
+        if app_env("DATABASE_URL") is .Some(_) { return "postgres://localhost/skillbox" }
+        return read_secret_file_app("DATABASE_URL") ?? "postgres://localhost/skillbox"
+    }
+    app_env("DATABASE_URL") ?? "postgres://localhost/skillbox"
+}
+
+/// Startup-only variant for migration before AppConfig is provided.
+pub fn startup_database_url() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("DATABASE_URL_FILE") is .Some(_) {
+        if std.sys.Env.var("DATABASE_URL") is .Some(_) { return "postgres://localhost/skillbox" }
+        return read_secret_file_env("DATABASE_URL") ?? "postgres://localhost/skillbox"
+    }
+    std.sys.Env.var("DATABASE_URL") ?? "postgres://localhost/skillbox"
+}

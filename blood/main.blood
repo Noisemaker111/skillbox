@@ -23,9 +23,7 @@ fn reset_conns(mut conns: Vec<pg.Conn>) needs { std.sys.Net, std.sys.Poll } {
     }
 }
 
-layer SkillboxApp: http.App needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, std.sys.Fs } {
-    let login_window: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
-    let login_count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+layer SkillboxApp: http.App needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, AppConfig, std.sys.Fs, RecommendStore } {
     let db: std.sync.Shared<std.sync.Mutex<Vec<pg.Conn>>> = std.sync.Shared.new_mutex<Vec<pg.Conn>>(Vec.new<pg.Conn>())
     defer release_db(move db)
 
@@ -89,13 +87,14 @@ layer SkillboxApp: http.App needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.
         }
         let response: http.Response = std.sync.Shared.with_mutex<Vec<pg.Conn>, http.Response>(db, |mut conns: Vec<pg.Conn>| -> http.Response {
             if conns.len() == 0u64 {
-                let db_url: str = std.sys.Env.var("DATABASE_URL") ?? "postgres://skillbox:skillbox@127.0.0.1:55432/skillbox?sslmode=disable"
-                let cfg: pg.Config = try { pg.Config.from_url(db_url)? } catch { _ => return problem_response(500u16, "Internal service error") }
+                let db_url: str = database_url_value()
+                let normalized_url: str = normalize_db_url(db_url)
+                let cfg: pg.Config = try { pg.Config.from_url(normalized_url)? } catch { _ => return problem_response(500u16, "Internal service error") }
                 let cn: pg.Conn = try { pg.connect(cfg)? } catch { _ => return problem_response(500u16, "Internal service error") }
                 conns.push(move cn)
             }
             let result: http.Response = try {
-                handle_route(mut req, mut conns[0u64], login_window, login_count)?
+                handle_route(mut req, mut conns[0u64])?
             } catch {
                 ApiErr.Problem { status, message } => {
                     cleanup_after_error(mut conns)
@@ -282,15 +281,15 @@ fn content_type_for(path: str) -> str {
     "application/octet-stream"
 }
 
-fn read_static_bytes(rel: str) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Env } {
-    let root: str = std.sys.Env.var("SKILLBOX_ROOT") ?? "."
+fn read_static_bytes(rel: str) -> Option<Vec<u8>> needs { std.sys.Fs, AppConfig } {
+    let root: str = app_env("SKILLBOX_ROOT") ?? "."
     let path: str = if root == "." { "./${rel}" } else if root.ends_with("/") { "${root}${rel}" } else { "${root}/${rel}" }
     let exists: bool = try { std.sys.Fs.exists(path.clone())? } catch { _ => false }
     if !exists { return .None }
     try { .Some(std.sys.Fs.read(path)?) } catch { _ => .None }
 }
 
-fn handle_static_route(mut req: http.Request, rid: u32) -> http.Response needs { std.sys.Fs, std.sys.Env } {
+fn handle_static_route(mut req: http.Request, rid: u32) -> http.Response needs { std.sys.Fs, AppConfig } {
     if rid == 34u32 {
         let rest: str = req.param(0u64) ?? ""
         if rest.len() == 0u64 || rest.contains("..") || rest.contains("\\") { return http.Response.status(404u16) }
@@ -330,7 +329,7 @@ fn handle_static_route(mut req: http.Request, rid: u32) -> http.Response needs {
     spa_fallback()
 }
 
-fn spa_fallback() -> http.Response needs { std.sys.Fs, std.sys.Env } {
+fn spa_fallback() -> http.Response needs { std.sys.Fs, AppConfig } {
     match read_static_bytes("dist/index.html") {
         .Some(bytes) => http.Response.bytes(200u16, move bytes).with_content_type("text/html; charset=UTF-8"),
         .None => http.Response.text(200u16, "Skillbox API is running. Build the web UI to open the library.").with_content_type("text/plain; charset=UTF-8"),
@@ -341,10 +340,10 @@ fn strip_trailing_slash(s: str) -> str {
     s.clone()
 }
 
-fn is_allowed_origin(origin: str) -> bool needs { std.sys.Env } {
-    let app: str = std.sys.Env.var("SKILLBOX_ORIGIN") ?? "http://127.0.0.1:4791"
+fn is_allowed_origin(origin: str) -> bool needs { AppConfig } {
+    let app: str = app_env("SKILLBOX_ORIGIN") ?? "http://127.0.0.1:4791"
     if strip_trailing_slash(app) == origin { return true }
-    if std.sys.Env.var("SKILLBOX_ALLOWED_ORIGINS") is .Some(raw) {
+    if app_env("SKILLBOX_ALLOWED_ORIGINS") is .Some(raw) {
         for item in raw.split(",") {
             let t: str = item.trim()
             if t.len() > 0u64 && strip_trailing_slash(t) == origin { return true }
@@ -353,7 +352,7 @@ fn is_allowed_origin(origin: str) -> bool needs { std.sys.Env } {
     false
 }
 
-fn check_origin(req: http.Request) -> () needs { std.sys.Env } fails { ApiErr } {
+fn check_origin(req: http.Request) -> () needs { AppConfig } fails { ApiErr } {
     let pathb: [u8] = req.path()
     let path: str = try { std.bytes.to_str(pathb)? } catch { _ => "" }
     if !path.starts_with("/api/") { return () }
@@ -370,10 +369,10 @@ fn check_origin(req: http.Request) -> () needs { std.sys.Env } fails { ApiErr } 
     ()
 }
 
-fn handle_route(mut req: http.Request, mut c: pg.Conn, login_window: std.sync.Atomic<u64>, login_count: std.sync.Atomic<u64>) -> http.Response needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, std.sys.Fs } fails { ApiErr } {
+fn handle_route(mut req: http.Request, mut c: pg.Conn) -> http.Response needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, AppConfig, std.sys.Fs, RecommendStore } fails { ApiErr } {
     let rid: u32 = req.route_id()
     check_origin(req)?
-    if rid >= 34u32 {
+    if rid >= 34u32 && rid <= 39u32 {
         return handle_static_route(mut req, rid)
     }
     if rid == 0u32 {
@@ -382,19 +381,19 @@ fn handle_route(mut req: http.Request, mut c: pg.Conn, login_window: std.sync.At
         return json_response(200u16, "{\"ok\":true,\"service\":\"skillbox\"}")
     }
     if rid == 1u32 {
-        return handle_login(req, mut c, login_window, login_count)?
+        return handle_login(req, mut c)?
     }
     if rid == 2u32 {
         return handle_logout(req, mut c)?
     }
     if rid == 3u32 {
-        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let configured: str = admin_token_value()
         let p: Principal = authenticate(mut c, req, true, configured)?
         let body: str = "{\"name\":${json_str(p.name)},\"role\":${json_str(p.role)}}"
         return json_response(200u16, body)
     }
     if rid == 4u32 {
-        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let configured: str = admin_token_value()
         let p: Principal = authenticate(mut c, req, true, configured)?
         let query: str = query_param(req, "query") ?? ""
         let limit_opt: Option<u64> = parse_opt_query_u64(req, "limit", 1u64, 500u64)?
@@ -409,7 +408,7 @@ fn handle_route(mut req: http.Request, mut c: pg.Conn, login_window: std.sync.At
         return json_response(200u16, body)
     }
     if rid == 5u32 {
-        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let configured: str = admin_token_value()
         let p: Principal = authenticate(mut c, req, true, configured)?
         let id: str = req.param(0u64) ?? ""
         let revision: Option<str> = query_param(req, "revision")
@@ -417,7 +416,7 @@ fn handle_route(mut req: http.Request, mut c: pg.Conn, login_window: std.sync.At
         return json_response(200u16, body)
     }
     if rid == 7u32 {
-        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let configured: str = admin_token_value()
         let p: Principal = authenticate(mut c, req, true, configured)?
         let id: str = req.param(0u64) ?? ""
         let revision: str = query_param(req, "revision") ?? ""
@@ -427,7 +426,7 @@ fn handle_route(mut req: http.Request, mut c: pg.Conn, login_window: std.sync.At
         return json_response(200u16, body)
     }
     if rid == 8u32 {
-        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let configured: str = admin_token_value()
         let p: Principal = authenticate(mut c, req, true, configured)?
         let id: str = req.param(0u64) ?? ""
         let revision: Option<str> = query_param(req, "revision")
@@ -435,21 +434,21 @@ fn handle_route(mut req: http.Request, mut c: pg.Conn, login_window: std.sync.At
         return json_response(200u16, body)
     }
     if rid == 9u32 {
-        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let configured: str = admin_token_value()
         let p: Principal = authenticate(mut c, req, true, configured)?
         let id: str = req.param(0u64) ?? ""
         let body: str = history_response(mut c, p, id)?
         return json_response(200u16, body)
     }
     if rid == 18u32 {
-        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let configured: str = admin_token_value()
         let p: Principal = authenticate(mut c, req, true, configured)?
         let ref_id: str = req.param(0u64) ?? ""
         let body: str = resolve_skill_reference(mut c, p, ref_id)?
         return json_response(200u16, body)
     }
     if rid == 10u32 {
-        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let configured: str = admin_token_value()
         let p: Principal = authenticate(mut c, req, true, configured)?
         let id: str = req.param(0u64) ?? ""
         let body: std.json.Value = parse_body(req)?
@@ -465,7 +464,7 @@ fn handle_route(mut req: http.Request, mut c: pg.Conn, login_window: std.sync.At
         return json_response(200u16, resp)
     }
     if rid == 11u32 {
-        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let configured: str = admin_token_value()
         let p: Principal = authenticate(mut c, req, true, configured)?
         let id: str = req.param(0u64) ?? ""
         let body: std.json.Value = parse_body(req)?
@@ -477,7 +476,7 @@ fn handle_route(mut req: http.Request, mut c: pg.Conn, login_window: std.sync.At
         return json_response(200u16, resp)
     }
     if rid == 12u32 {
-        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let configured: str = admin_token_value()
         let p: Principal = authenticate(mut c, req, true, configured)?
         let id: str = req.param(0u64) ?? ""
         let body: std.json.Value = parse_body(req)?
@@ -493,7 +492,7 @@ fn handle_route(mut req: http.Request, mut c: pg.Conn, login_window: std.sync.At
         return json_response(200u16, resp)
     }
     if rid == 13u32 {
-        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let configured: str = admin_token_value()
         let p: Principal = authenticate(mut c, req, true, configured)?
         let id: str = req.param(0u64) ?? ""
         let body: std.json.Value = parse_body(req)?
@@ -513,7 +512,7 @@ fn handle_route(mut req: http.Request, mut c: pg.Conn, login_window: std.sync.At
         return json_response(200u16, resp)
     }
     if rid == 14u32 {
-        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let configured: str = admin_token_value()
         let p: Principal = authenticate(mut c, req, true, configured)?
         let id: str = req.param(0u64) ?? ""
         let body: std.json.Value = parse_body(req)?
@@ -524,7 +523,7 @@ fn handle_route(mut req: http.Request, mut c: pg.Conn, login_window: std.sync.At
         return json_response(200u16, resp)
     }
     if rid == 15u32 {
-        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let configured: str = admin_token_value()
         let p: Principal = authenticate(mut c, req, true, configured)?
         let id: str = req.param(0u64) ?? ""
         let body: std.json.Value = parse_body(req)?
@@ -536,7 +535,7 @@ fn handle_route(mut req: http.Request, mut c: pg.Conn, login_window: std.sync.At
         return json_response(200u16, resp)
     }
     if rid == 16u32 {
-        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let configured: str = admin_token_value()
         let p: Principal = authenticate(mut c, req, true, configured)?
         let id: str = req.param(0u64) ?? ""
         let body: std.json.Value = parse_body(req)?
@@ -557,19 +556,19 @@ fn handle_route(mut req: http.Request, mut c: pg.Conn, login_window: std.sync.At
         return json_response(200u16, resp)
     }
     if rid == 19u32 {
-        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let configured: str = admin_token_value()
         let p: Principal = authenticate(mut c, req, true, configured)?
         if p.role != "admin" { fail problem(403u16, "Administrator access required") }
         return json_response(200u16, profiles_list(mut c)?)
     }
     if rid == 20u32 {
-        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let configured: str = admin_token_value()
         let p: Principal = authenticate(mut c, req, true, configured)?
         let body: std.json.Value = parse_body(req)?
         return json_response(200u16, save_profile(mut c, p, body, .None, .None)?)
     }
     if rid == 21u32 {
-        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let configured: str = admin_token_value()
         let p: Principal = authenticate(mut c, req, true, configured)?
         let id: str = req.param(0u64) ?? ""
         let body: std.json.Value = parse_body(req)?
@@ -578,32 +577,32 @@ fn handle_route(mut req: http.Request, mut c: pg.Conn, login_window: std.sync.At
         return json_response(200u16, save_profile(mut c, p, body, .Some(id), .Some(version))?)
     }
     if rid == 22u32 {
-        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let configured: str = admin_token_value()
         let p: Principal = authenticate(mut c, req, true, configured)?
         let id: str = req.param(0u64) ?? ""
         return json_response(200u16, delete_profile(mut c, p, id)?)
     }
     if rid == 23u32 {
-        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let configured: str = admin_token_value()
         let p: Principal = authenticate(mut c, req, true, configured)?
         if p.role != "admin" { fail problem(403u16, "Administrator access required") }
         return json_response(200u16, clients_list(mut c)?)
     }
     if rid == 24u32 {
-        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let configured: str = admin_token_value()
         let p: Principal = authenticate(mut c, req, true, configured)?
         let body: std.json.Value = parse_body(req)?
         return json_response(200u16, create_client(mut c, p, body)?)
     }
     if rid == 25u32 {
-        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let configured: str = admin_token_value()
         let p: Principal = authenticate(mut c, req, true, configured)?
         let id: str = req.param(0u64) ?? ""
         let body: std.json.Value = parse_body(req)?
         return json_response(200u16, patch_client(mut c, p, id, body)?)
     }
     if rid == 26u32 {
-        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let configured: str = admin_token_value()
         let p: Principal = authenticate(mut c, req, true, configured)?
         let id: str = req.param(0u64) ?? ""
         let body: std.json.Value = parse_body(req)?
@@ -615,18 +614,18 @@ fn handle_route(mut req: http.Request, mut c: pg.Conn, login_window: std.sync.At
         return json_response(200u16, propose_skill(mut c, p, id, files, expected, message)?)
     }
     if rid == 27u32 {
-        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let configured: str = admin_token_value()
         let p: Principal = authenticate(mut c, req, true, configured)?
         return json_response(200u16, list_proposals(mut c, p)?)
     }
     if rid == 28u32 {
-        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let configured: str = admin_token_value()
         let p: Principal = authenticate(mut c, req, true, configured)?
         let id: str = req.param(0u64) ?? ""
         return json_response(200u16, proposal_detail(mut c, p, id)?)
     }
     if rid == 29u32 {
-        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let configured: str = admin_token_value()
         let p: Principal = authenticate(mut c, req, true, configured)?
         let id: str = req.param(0u64) ?? ""
         let body: std.json.Value = parse_body(req)?
@@ -636,7 +635,7 @@ fn handle_route(mut req: http.Request, mut c: pg.Conn, login_window: std.sync.At
         return json_response(200u16, review_proposal(mut c, p, id, decision)?)
     }
     if rid == 30u32 {
-        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let configured: str = admin_token_value()
         let p: Principal = authenticate(mut c, req, true, configured)?
         return json_response(200u16, events_list(mut c, p, req)?)
     }
@@ -644,26 +643,121 @@ fn handle_route(mut req: http.Request, mut c: pg.Conn, login_window: std.sync.At
         if req.header("origin") is .Some(origin) {
             if !is_allowed_origin(origin) { fail problem(403u16, "Origin not allowed") }
         }
-        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let configured: str = admin_token_value()
         let p: Principal = authenticate(mut c, req, false, configured)?
         let reply: McpReply = handle_mcp(mut c, p, req)?
         if reply.status == 202u16 { return http.Response.empty(reply.status) }
         return json_response(reply.status, reply.body)
     }
     if rid == 32u32 || rid == 33u32 {
-        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+        let configured: str = admin_token_value()
         let _p: Principal = authenticate(mut c, req, false, configured)?
         return json_response(405u16, "{\"error\":\"Use POST for stateless MCP\"}")
     }
-    if rid == 6u32 || rid == 17u32 || (rid >= 40u32 && rid <= 50u32) {
-        let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
-        let _p: Principal = authenticate(mut c, req, true, configured)?
-        fail problem(501u16, "This endpoint is not ported to the Blood server yet")
+    if rid == 6u32 {
+        let configured: str = admin_token_value()
+        let p: Principal = authenticate(mut c, req, true, configured)?
+        let id: str = req.param(0u64) ?? ""
+        return json_response(200u16, manifest_for_body(mut c, p, id)?)
+    }
+    if rid == 17u32 {
+        let configured: str = admin_token_value()
+        let p: Principal = authenticate(mut c, req, true, configured)?
+        let offset: u64 = 0u64
+        if query_param(req, "offset") is .Some(raw) {
+            if raw.len() > 0u64 {
+                let parsed: u64 = try { std.num.parse_u64(raw)? } catch { _ => fail problem(400u16, "Invalid request") }
+                if parsed > 99_999_999u64 { fail problem(400u16, "Invalid request") }
+                offset = parsed
+            }
+        }
+        return json_response(200u16, compatibility_page_body(mut c, p, offset)?)
+    }
+    if rid == 40u32 {
+        let configured: str = admin_token_value()
+        let p: Principal = authenticate(mut c, req, true, configured)?
+        let body: std.json.Value = parse_body(req)?
+        let input: RecInput = match parse_rec_input(body, false) {
+            .Ok(x) => x,
+            .Err(e) => fail e,
+        }
+        return json_response(200u16, recommend_skills_json(mut c, req, p, input, true)?)
+    }
+    if rid == 43u32 {
+        let configured: str = admin_token_value()
+        let p: Principal = authenticate(mut c, req, true, configured)?
+        if p.role != "admin" { fail problem(403u16, "Administrator access required") }
+        return json_response(200u16, gateway_settings_body(mut c)?)
+    }
+    if rid == 44u32 {
+        let configured: str = admin_token_value()
+        let p: Principal = authenticate(mut c, req, true, configured)?
+        if p.role != "admin" { fail problem(403u16, "Administrator access required") }
+        let body: std.json.Value = parse_body(req)?
+        return json_response(200u16, gateway_configure_body(mut c, body)?)
+    }
+    if rid == 45u32 {
+        let configured: str = admin_token_value()
+        let p: Principal = authenticate(mut c, req, true, configured)?
+        if p.role != "admin" { fail problem(403u16, "Administrator access required") }
+        return json_response(200u16, executor_settings_body(mut c)?)
+    }
+    if rid == 46u32 {
+        let configured: str = admin_token_value()
+        let p: Principal = authenticate(mut c, req, true, configured)?
+        if p.role != "admin" { fail problem(403u16, "Administrator access required") }
+        let body: std.json.Value = parse_body(req)?
+        return json_response(200u16, executor_configure_body(mut c, body)?)
+    }
+    if rid == 47u32 {
+        let configured: str = admin_token_value()
+        let p: Principal = authenticate(mut c, req, true, configured)?
+        if p.role != "admin" { fail problem(403u16, "Administrator access required") }
+        return json_response(200u16, executor_authorize(mut c, .None, .None)?)
+    }
+    if rid == 48u32 {
+        let configured: str = admin_token_value()
+        let p: Principal = authenticate(mut c, req, true, configured)?
+        if p.role != "admin" { fail problem(403u16, "Administrator access required") }
+        return json_response(200u16, executor_disconnect(mut c)?)
+    }
+    if rid == 49u32 {
+        let configured: str = admin_token_value()
+        let p: Principal = authenticate(mut c, req, true, configured)?
+        let _ = p
+        let code: Option<str> = query_param(req, "code")
+        let state: Option<str> = query_param(req, "state")
+        if code is .None || state is .None {
+            fail problem(400u16, "Authorization was not completed")
+        }
+        let _ = executor_authorize(mut c, code, state)?
+        return http.Response.status(302u16).with_header("Location", "/settings")
+    }
+    if rid == 50u32 {
+        let configured: str = admin_token_value()
+        let p: Principal = authenticate(mut c, req, true, configured)?
+        if p.role != "admin" { fail problem(403u16, "Administrator access required") }
+        let refresh: bool = (query_param(req, "refresh") ?? "") == "true"
+        return json_response(200u16, executor_catalog_body(mut c, refresh)?)
+    }
+    if rid == 41u32 {
+        let configured: str = admin_token_value()
+        let p: Principal = authenticate(mut c, req, true, configured)?
+        if p.role != "admin" { fail problem(403u16, "Administrator access required") }
+        let body: std.json.Value = parse_body(req)?
+        return json_response(200u16, github_preview_body(mut c, body)?)
+    }
+    if rid == 42u32 {
+        let configured: str = admin_token_value()
+        let p: Principal = authenticate(mut c, req, true, configured)?
+        if p.role != "admin" { fail problem(403u16, "Administrator access required") }
+        let body: std.json.Value = parse_body(req)?
+        return json_response(200u16, github_publish_body(mut c, p, body)?)
     }
     problem_response(404u16, "Not found")
 }
 
-fn handle_login(req: http.Request, mut c: pg.Conn, login_window: std.sync.Atomic<u64>, login_count: std.sync.Atomic<u64>) -> http.Response needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env } fails { ApiErr } {
+fn handle_login(req: http.Request, mut c: pg.Conn) -> http.Response needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, AppConfig, std.sys.Fs, RecommendStore } fails { ApiErr } {
     let body: std.json.Value = parse_body(req)?
     if !body.is_object() { fail problem(400u16, "Invalid request") }
     let key: str = match value_str(body, "key") {
@@ -671,25 +765,19 @@ fn handle_login(req: http.Request, mut c: pg.Conn, login_window: std.sync.Atomic
         .None => fail problem(400u16, "Invalid request"),
     }
     if key.len() == 0u64 || key.len() > 512u64 { fail problem(400u16, "Invalid request") }
-    let configured: str = std.sys.Env.var("SKILLBOX_ADMIN_TOKEN") ?? ""
+    let configured: str = admin_token_value()
     let now_ms: u64 = std.sys.Clock.now() / 1_000_000u64
-    let start: u64 = std.sync.Atomic.load(login_window, std.sync.Ordering.Acquire)
-    if now_ms - start > 60000u64 {
-        let _ = login_window.compare_exchange(start, now_ms, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
-        std.sync.Atomic.store(login_count, 0u64, std.sync.Ordering.Release)
-    }
-    let count: u64 = std.sync.Atomic.load(login_count, std.sync.Ordering.Acquire)
-    if count >= 10u64 { fail problem(429u16, "Too many attempts. Try again in a minute.") }
+    if !RecommendStore.login_allowed(now_ms) { fail problem(429u16, "Too many attempts. Try again in a minute.") }
     let ok: bool = configured.len() >= 32u64 && sha256_str(key) == sha256_str(configured)
     if !ok {
-        let _ = login_count.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        RecommendStore.login_fail(now_ms)
         fail problem(401u16, "Invalid access key")
     }
     let secret: str = random_token()?
     let hash: str = sha256_str(secret)
     let _ = db_exec(mut c, "DELETE FROM sessions WHERE expires_at < now()", [])?
     let _ = db_exec(mut c, "INSERT INTO sessions(hash, expires_at) VALUES ($1, now() + interval '1 day')", [p_text(hash)])?
-    let origin: str = std.sys.Env.var("SKILLBOX_ORIGIN") ?? "http://127.0.0.1:4791"
+    let origin: str = app_env("SKILLBOX_ORIGIN") ?? "http://127.0.0.1:4791"
     let secure_cookie: bool = origin.starts_with("https:")
     let cookie: str = if secure_cookie {
         "skillbox_session=${secret}; Path=/; Max-Age=86400; HttpOnly; Secure; SameSite=Strict"
@@ -707,15 +795,82 @@ fn handle_logout(req: http.Request, mut c: pg.Conn) -> http.Response needs { std
     json_response(200u16, "{\"ok\":true}").with_added_header("Set-Cookie", "skillbox_session=; Path=/; Max-Age=0")
 }
 
+fn parse_host_addr(host: str) -> u32 {
+    if host == "localhost" { return http.LOOPBACK }
+    let parts: Vec<str> = host.split(".")
+    if parts.len() != 4u64 { return http.LOOPBACK }
+    let acc: u32 = 0u32
+    for part in parts {
+        let n: u64 = try { std.num.parse_u64(part)? } catch { _ => return http.LOOPBACK }
+        if n > 255u64 { return http.LOOPBACK }
+        acc = (acc << 8u32) | n.to_u32()
+    }
+    acc
+}
+
+fn run_shard(fd_raw: i32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, AppConfig, std.sys.Fs, RecommendStore } {
+    let fd: std.os.Fd = std.os.from_raw(fd_raw)
+    provide { SkillboxApp } {
+        let opts: http.ServeOptions = http.ServeOptions { config: http.Config { max_body: 12_000_000u64 } }
+        try {
+            let _ = http.serve_on(fd, opts, |_ms: u64| -> http.TickAction { http.TickAction.Continue })?
+        } catch {
+            _ => {
+            }
+        }
+    }
+    // The ListenerShards owner closes the descriptor after all shards return.
+    let _ = std.os.into_raw(move fd)
+}
+
+fn launch_shards(borrowed: Vec<std.os.BorrowedFd>, idx: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.TlsRoots, AppConfig, std.sys.Fs, RecommendStore, std.tasks.Tasks } {
+    if idx >= borrowed.len() { return }
+    let fd_raw: i32 = borrowed[idx].raw_fd()
+    scope {
+        let job: std.tasks.Task<(), std.tasks.NoError> = fork {
+            run_shard(fd_raw)
+        }
+        launch_shards(borrowed, idx + 1u64)
+        let _ = std.tasks.Task.join<(), std.tasks.NoError>(move job)
+    }
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host, SkillboxApp } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        match startup_check() {
+            .Err(message) => {
+                std.sys.Stdio.eprintln("Error: ${message}")
+                return 1u8
+            }
+            .Ok(_) => {}
+        }
+        let migrate_ok: bool = try {
+            let mut_db: pg.Conn = db_open(startup_database_url())?
+            let res: Result<(), ApiErr> = try {
+                migrate(mut mut_db)?
+                .Ok(())
+            } catch { e => .Err(e) }
+            db_close(move mut_db)
+            res.is_ok()
+        } catch { _ => false }
+        if !migrate_ok {
+            std.sys.Stdio.eprintln("Error: database migration failed")
+            return 1u8
+        }
         let port_str: str = std.sys.Env.var("PORT") ?? "4791"
         let port: u16 = try { std.num.parse_u64(port_str)?.to_u16() } catch { _ => 4791u16 }
-        try {
-            http.serve_with(port, http.ServeOptions { config: http.Config { max_body: 12_000_000u64 } }, |_ms: u64| -> http.TickAction { http.TickAction.Continue })?
-        } catch {
-            _ => return 1u8
+        let host: str = std.sys.Env.var("HOST") ?? "127.0.0.1"
+        let addr: u32 = parse_host_addr(host)
+        let workers_str: str = std.sys.Env.var("SKILLBOX_WORKERS") ?? "8"
+        let workers: u64 = try { std.num.parse_u64(workers_str)? } catch { _ => 8u64 }
+        let shards: u64 = if workers == 0u64 { 1u64 } else if workers > 64u64 { 64u64 } else { workers }
+        let listeners: http.ListenerShards = try { http.listen_shards(addr, port, shards)? } catch { _ => return 1u8 }
+        let borrowed: Vec<std.os.BorrowedFd> = listeners.borrowed()
+        let env_map: std.sys.EnvMap = std.sys.Env.snapshot()
+        provide { AppConfigFrom(env_map), RecommendStoreLive } {
+            launch_shards(borrowed, 0u64)
         }
+        listeners.close()
         0u8
     }
 }

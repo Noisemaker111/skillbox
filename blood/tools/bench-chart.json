@@ -1,0 +1,204 @@
+{
+  "title": "Skillbox server — Blood native rewrite vs Bun",
+  "accentPrefix": "skillbox",
+  "subtitle": "True linear scale per task · Shorter bar is faster/cheaper · Identical seeded Postgres library and HTTP/MCP workload",
+  "legend": {
+    "ours": "Blood server",
+    "baseline-warm": "Bun server (stock)",
+    "baseline-cold": "Bun server (stock, fresh process)"
+  },
+  "repoUrl": "github.com/kitze/skillbox",
+  "caveats": [
+    "Paired alternating rounds on one shared 8-core dev box (loadavg 7.55/8.55/8.26/8.26/8.96/8.96); both servers used identical seeded Postgres copies and the same dist/ static assets.",
+    "Workload parity: 8/8 endpoints return identical parsed JSON (1/8 byte-identical; key order/whitespace differs). 1,200/1,200 requests OK on both.",
+    "Same-job throughput is warm steady-state after equal warmup; process startup is a separate cold-process workflow task, not request throughput."
+  ],
+  "provenance": {
+    "commit": "PENDING_LOCAL_COMMIT",
+    "command": "python3 tools/bench.py 1200 16 tools/bench-results.json && bench-chart render tools/bench-chart.json --out tools/bench.png --svg tools/bench.svg",
+    "capturedAt": "2026-12-24T20:34:13Z",
+    "inputs": [
+      {
+        "name": "skillbox src tree (Bun reference, 62d2a1d)",
+        "sha256": "502dd19f887a032a7e9bd7a0f74a64748377c4e054ee20b01a4be8264f6245f4"
+      },
+      {
+        "name": "blood server sources",
+        "sha256": "c834a44724226905a91da8c6a408003abe15d7b24270709a45777f08cd35a12d"
+      },
+      {
+        "name": "blood server binary",
+        "sha256": "5156740e98521e77733ba7ab12272b4fd8a1346107fbd105d1506fc7a3f36996"
+      },
+      {
+        "name": "seed SQL",
+        "sha256": "213fe98c21ab4d4bb02b4dc5d1aff9838d4708101abc1b424deb981bfd9cfb8d"
+      },
+      {
+        "name": "dist static assets",
+        "sha256": "c1fe41d99c47b7ad0be910ef4efcaf5b9e8cfb356c55f0239573b28acd1a4baf"
+      }
+    ],
+    "machine": {
+      "cpu": "Intel(R) Xeon(R) CPU E3-1270 v6 @ 3.80GHz",
+      "ramGb": 62,
+      "os": "Linux 6.8.0-155-generic x86-64",
+      "loadAvg": [
+        7.55,
+        17.47,
+        21.92
+      ]
+    }
+  },
+  "methodology": {
+    "pairedAlternating": true,
+    "rounds": 3,
+    "coldCacheMeasured": false,
+    "warmCacheMeasured": true,
+    "coldEvictionVerified": false,
+    "coldCacheNotApplicableReason": "Request workload is served from two identical seeded Postgres databases shared by the same database server; server-local file cache is identical static dist assets not touched by the workload. Fresh-process startup is measured separately as a cold workflow task.",
+    "scale": "linear"
+  },
+  "sections": [
+    {
+      "heading": "Same-job throughput — fixed 1,200 mixed HTTP + MCP requests, 16 concurrent clients",
+      "kind": "same-job",
+      "tasks": [
+        {
+          "title": "Whole request batch wall time (lower is faster)",
+          "note": "2.6× faster · 1.81 s vs 4.67 s",
+          "unit": "s",
+          "cacheState": "warm",
+          "targetKind": "real",
+          "targetDescription": "Real seeded Skillbox Postgres library (33 entries) through real Bun and Blood servers",
+          "sameWork": {
+            "verified": true,
+            "droppedItems": 0,
+            "parityMetric": "8/8 workload endpoints identical parsed JSON; 1,200/1,200 OK on both; same 16-client mixed workload"
+          },
+          "bars": [
+            {
+              "label": "Blood server (8 shards)",
+              "value": 1.815,
+              "display": "1.81 s (661 req/s)",
+              "role": "ours",
+              "samples": [
+                1.816,
+                1.898,
+                1.73
+              ],
+              "cpuSeconds": 0.38,
+              "peakRamMb": 6.3
+            },
+            {
+              "label": "Bun server (stock)",
+              "value": 4.673,
+              "display": "4.67 s (257 req/s)",
+              "role": "baseline-warm",
+              "samples": [
+                4.68,
+                4.895,
+                4.443
+              ],
+              "cpuSeconds": 3.7,
+              "peakRamMb": 153.9
+            }
+          ]
+        },
+        {
+          "title": "Peak server PSS under load (lower is lighter)",
+          "note": "24.3× less memory · 6.3 vs 153.9 MiB",
+          "unit": "MiB",
+          "cacheState": "warm",
+          "targetKind": "real",
+          "targetDescription": "Same server processes and workload; peak proportional set size sampled from /proc/<pid>/smaps_rollup",
+          "sameWork": {
+            "verified": true,
+            "droppedItems": 0,
+            "parityMetric": "Identical requests and responses; memory measured on the same two serving processes"
+          },
+          "bars": [
+            {
+              "label": "Blood server",
+              "value": 6.32,
+              "display": "6.3 MiB",
+              "role": "ours",
+              "samples": [
+                6.28,
+                6.32,
+                6.37
+              ],
+              "cpuSeconds": 0.38,
+              "peakRamMb": 6.3
+            },
+            {
+              "label": "Bun server",
+              "value": 153.9,
+              "display": "153.9 MiB",
+              "role": "baseline-warm",
+              "samples": [
+                149.1,
+                151.4,
+                161.22
+              ],
+              "cpuSeconds": 3.7,
+              "peakRamMb": 153.9
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "heading": "Workflow difference — fresh process start to /healthz (cold process, migrations ready)",
+      "kind": "workflow",
+      "tasks": [
+        {
+          "title": "Start server process → /healthz 200",
+          "note": "7.6× faster · no JIT/runtime boot · workflow difference, not request throughput",
+          "unit": "s",
+          "cacheState": "cold",
+          "targetKind": "real",
+          "targetDescription": "Full real server process start through schema migrations to /healthz on identical seeded Postgres copies",
+          "sameWork": {
+            "verified": true,
+            "droppedItems": 0,
+            "parityMetric": "Both answer /healthz 200 on identical seeded databases; alternating 5-sample paired startup"
+          },
+          "bars": [
+            {
+              "label": "Blood server",
+              "value": 0.053,
+              "display": "54 ms",
+              "role": "ours",
+              "samples": [
+                0.052,
+                0.048,
+                0.062,
+                0.053,
+                0.053
+              ],
+              "cpuSeconds": 0.38,
+              "peakRamMb": 6.3
+            },
+            {
+              "label": "Bun server",
+              "value": 0.405,
+              "display": "405 ms",
+              "role": "baseline-cold",
+              "samples": [
+                0.418,
+                0.394,
+                0.408,
+                0.417,
+                0.387
+              ],
+              "cpuSeconds": 3.7,
+              "peakRamMb": 153.9,
+              "workflowDifferent": true
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

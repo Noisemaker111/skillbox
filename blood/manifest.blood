@@ -1,0 +1,665 @@
+namespace skillbox_server
+
+pub struct CompatIssue {
+    pub code: str,
+    pub path: str,
+    pub message: str,
+    pub severity: str,
+}
+
+pub struct ManifestData {
+    pub json: str,
+    pub uri: str,
+    pub name: str,
+    pub description: str,
+}
+
+pub struct InspectResult {
+    pub compatible: bool,
+    pub issues: Vec<CompatIssue>,
+    pub issues_json: str,
+    pub manifest: Option<ManifestData>,
+}
+
+pub struct SkillUri {
+    pub reference_id: str,
+    pub name: str,
+    pub path: str,
+}
+
+fn is_lower_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+}
+
+fn is_lower_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+pub fn is_canonical_uuid(s: str) -> bool {
+    if s.len() != 36u64 { return false }
+    for i in 0..36u64 {
+        let b: u8 = s.byte(i)
+        let dash: bool = i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64
+        if dash {
+            if b != '-' { return false }
+        } else if !is_lower_hex(b) {
+            return false
+        }
+    }
+    true
+}
+
+fn is_valid_name(name: str) -> bool {
+    if name.len() == 0u64 || name.len() > 64u64 { return false }
+    let prev_dash: bool = false
+    for i in 0..name.len() {
+        let b: u8 = name.byte(i)
+        if b == '-' {
+            if i == 0u64 || prev_dash { return false }
+            prev_dash = true
+        } else if is_lower_alnum(b) {
+            prev_dash = false
+        } else {
+            return false
+        }
+    }
+    !prev_dash
+}
+
+pub fn is_valid_skill_path(path: str) -> bool {
+    if path.len() == 0u64 || path.len() > 240u64 { return false }
+    for i in 0..path.len() {
+        let b: u8 = path.byte(i)
+        if b == '\\' || b < 32u8 || b == ':' { return false }
+    }
+    let parts: Vec<str> = path.split("/")
+    for part in parts {
+        if part.len() == 0u64 || part == "." || part == ".." { return false }
+    }
+    true
+}
+
+fn uri_byte_ok(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') ||
+    b == '-' || b == '_' || b == '.' || b == '!' || b == '~' || b == '*' || b == '\'' || b == '(' || b == ')'
+}
+
+pub fn encode_uri_component(s: str) -> str {
+    let out: str = ""
+    let hex: str = "0123456789ABCDEF"
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        if uri_byte_ok(b) {
+            out.push(s[i..i + 1u64])
+        } else {
+            out.push("%")
+            let hi: u64 = b.to_u64() >> 4u64
+            let lo: u64 = b.to_u64() & 15u64
+            out.push(hex[hi..hi + 1u64])
+            out.push(hex[lo..lo + 1u64])
+        }
+    }
+    out
+}
+
+fn hex_digit_upper(b: u8) -> i64 {
+    if b >= '0' && b <= '9' { return (b - '0').to_i64() }
+    if b >= 'a' && b <= 'f' { return (b - 'a').to_i64() + 10i64 }
+    if b >= 'A' && b <= 'F' { return (b - 'A').to_i64() + 10i64 }
+    -1i64
+}
+
+/// Strict decodeURIComponent: rejects malformed escapes and invalid UTF-8.
+pub fn decode_uri_component(s: str) -> Option<str> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b == '%' {
+            if i + 2u64 >= n { return .None }
+            let v1: i64 = hex_digit_upper(s.byte(i + 1u64))
+            let v2: i64 = hex_digit_upper(s.byte(i + 2u64))
+            if v1 < 0i64 || v2 < 0i64 { return .None }
+            out.push_byte((v1 * 16i64 + v2).to_u8())
+            i += 3u64
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    let decoded: str = try { std.text.from_utf8_slice(out.view_of())? } catch { _ => return .None }
+    .Some(decoded.clone())
+}
+
+pub fn skill_resource_uri(reference_id: str, name: str, path: str) -> Option<str> {
+    if !is_canonical_uuid(reference_id) || !is_valid_name(name) || !is_valid_skill_path(path) {
+        return .None
+    }
+    let segs: Vec<str> = path.split("/")
+    let enc: str = ""
+    for i in 0..segs.len() {
+        if i > 0u64 { enc.push("/") }
+        enc.push(encode_uri_component(segs[i]))
+    }
+    .Some("skill://skillbox/${reference_id}/${name}/${enc}")
+}
+
+pub fn parse_skill_resource_uri(uri: str) -> Option<SkillUri> {
+    if uri.contains("?") || uri.contains("#") { return .None }
+    let prefix: str = "skill://skillbox/"
+    if !uri.starts_with(prefix) { return .None }
+    let rest: str = uri[prefix.len()..uri.len()].clone()
+    let parts: Vec<str> = rest.split("/")
+    if parts.len() < 3u64 { return .None }
+    let reference_id: str = parts[0u64]
+    let name: str = parts[1u64]
+    if reference_id.len() == 0u64 || name.len() == 0u64 { return .None }
+    let enc = ""
+    for i in 2u64..parts.len() {
+        if i > 2u64 { enc.push("/") }
+        let decoded: Option<str> = decode_uri_component(parts[i])
+        let d: str = match decoded { .Some(x) => x, .None => return .None }
+        if d.contains("/") { return .None }
+        enc.push(d)
+    }
+    if enc.len() == 0u64 { return .None }
+    let canonical: Option<str> = skill_resource_uri(reference_id, name, enc.clone())
+    match canonical {
+        .Some(c) => {
+            if c != uri { return .None }
+            .Some(SkillUri { reference_id: reference_id.clone(), name: name.clone(), path: enc.clone() })
+        }
+        .None => .None,
+    }
+}
+
+pub fn verified_file_bytes(f: SkillFile) -> Option<Vec<u8>> {
+    let bytes: Vec<u8> = try { base64_decode_std(f.content.clone())? } catch { _ => return .None }
+    if base64_encode_std(bytes.view_of()) != f.content { return .None }
+    if bytes.len() != f.size { return .None }
+    if sha256_hex(bytes.view_of()) != f.sha256 { return .None }
+    .Some(move bytes)
+}
+
+fn utf8_strict(bytes: [u8]) -> Option<str> {
+    try {
+        .Some(std.text.from_utf8_slice(bytes)?)
+    } catch {
+        _ => .None,
+    }
+}
+
+fn utf16_len(s: str) -> u64 {
+    let n: u64 = 0u64
+    for c in s.chars() {
+        if c > 0xFFFFu32 { n += 2u64 } else { n += 1u64 }
+    }
+    n
+}
+
+fn is_js_timestamp(raw: str) -> bool {
+    // Dates like 2026-01-01 (and full YAML timestamps) are Date objects in js-yaml, not JSON values.
+    let b: [u8] = raw
+    let n: u64 = b.len()
+    if n < 8u64 { return false }
+    // Date: YYYY-M-D
+    let i: u64 = 0u64
+    let digits: u64 = 0u64
+    while i < n && b[i] >= '0' && b[i] <= '9' { digits += 1u64; i += 1u64 }
+    if digits == 4u64 && i < n && b[i] == '-' {
+        i += 1u64
+        let dm: u64 = 0u64
+        while i < n && b[i] >= '0' && b[i] <= '9' { dm += 1u64; i += 1u64 }
+        if dm >= 1u64 && dm <= 2u64 && i < n && b[i] == '-' {
+            i += 1u64
+            let dd: u64 = 0u64
+            while i < n && b[i] >= '0' && b[i] <= '9' { dd += 1u64; i += 1u64 }
+            if dd >= 1u64 && dd <= 2u64 {
+                if i == n { return true }
+                let c: u8 = b[i]
+                if c == 'T' || c == 't' || c == ' ' || c == '\t' { return true }
+            }
+        }
+    }
+    false
+}
+
+fn is_yaml_num(raw: str) -> bool {
+    let n: u64 = raw.len()
+    if n == 0u64 { return false }
+    let bytes: [u8] = raw
+    let i: u64 = 0u64
+    let j: u64 = 0u64
+    if bytes[0u64] == '-' || bytes[0u64] == '+' { j = 1u64 }
+    if j >= n { return false }
+    let digits: bool = false
+    let dot: bool = false
+    let exp: bool = false
+    while j < n {
+        let b: u8 = bytes[j]
+        if b >= '0' && b <= '9' {
+            digits = true
+        } else if b == '.' && !dot && !exp {
+            dot = true
+        } else if (b == 'e' || b == 'E') && digits && !exp {
+            exp = true
+            if j + 1u64 < n {
+                let nb: u8 = bytes[j + 1u64]
+                if nb == '+' || nb == '-' { j += 1u64 }
+            }
+        } else {
+            return false
+        }
+        j += 1u64
+    }
+    let _ = i
+    digits
+}
+
+pub struct YamlConv {
+    pub json: str,
+    pub has_date: bool,
+}
+
+fn yaml_conv_node(doc: yaml.Doc, id: yaml.NodeId) -> YamlConv {
+    let kind: yaml.NodeKind = doc.kind(id)
+    if kind == yaml.NodeKind.Scalar {
+        let raw: str = doc.as_str(id) ?? ""
+        if doc.scalar_style(id) != yaml.ScalarStyle.Plain {
+            return YamlConv { json: json_str(raw), has_date: false }
+        }
+        if raw.len() == 0u64 || raw == "null" || raw == "Null" || raw == "NULL" || raw == "~" {
+            return YamlConv { json: "null".clone(), has_date: false }
+        }
+        if is_js_timestamp(raw) {
+            return YamlConv { json: "null".clone(), has_date: true }
+        }
+        if raw == "true" || raw == "True" || raw == "TRUE" {
+            return YamlConv { json: "true".clone(), has_date: false }
+        }
+        if raw == "false" || raw == "False" || raw == "FALSE" {
+            return YamlConv { json: "false".clone(), has_date: false }
+        }
+        if is_yaml_num(raw) {
+            return YamlConv { json: raw.clone(), has_date: false }
+        }
+        return YamlConv { json: json_str(raw), has_date: false }
+    }
+    if kind == yaml.NodeKind.Alias {
+        if doc.resolve(id) is .Some(target) {
+            return yaml_conv_node(doc, target)
+        }
+        return YamlConv { json: "null".clone(), has_date: false }
+    }
+    if kind == yaml.NodeKind.Seq {
+        let out: str = "["
+        let has_date: bool = false
+        let n: u64 = doc.child_count(id)
+        for i in 0..n {
+            if doc.at(id, i) is .Some(child) {
+                let c: YamlConv = yaml_conv_node(doc, child)
+                if i > 0u64 { out.push(",") }
+                out.push(c.json)
+                if c.has_date { has_date = true }
+            }
+        }
+        out.push("]")
+        return YamlConv { json: out, has_date }
+    }
+    if kind == yaml.NodeKind.Map {
+        let out: str = "{"
+        let has_date: bool = false
+        let pairs: u64 = doc.pair_count(id)
+        for i in 0..pairs {
+            if doc.at(id, i * 2u64) is .Some(knode) && doc.at(id, i * 2u64 + 1u64) is .Some(vnode) {
+                if i > 0u64 { out.push(",") }
+                let key: str = doc.as_str(knode) ?? ""
+                let c: YamlConv = yaml_conv_node(doc, vnode)
+                out.push(json_str(key))
+                out.push(":")
+                out.push(c.json)
+                if c.has_date { has_date = true }
+            }
+        }
+        out.push("}")
+        return YamlConv { json: out, has_date }
+    }
+    if kind == yaml.NodeKind.Doc {
+        if doc.doc_root(0u64) is .Some(root) {
+            return yaml_conv_node(doc, root)
+        }
+        return YamlConv { json: "{}".clone(), has_date: false }
+    }
+    YamlConv { json: "null".clone(), has_date: false }
+}
+
+pub enum YamlInspectKind {
+    ParseError,
+    NonObject,
+    Object { json: str, has_date: bool },
+}
+
+pub fn yaml_inspect(header: str) -> YamlInspectKind {
+    let doc: yaml.Doc = try { yaml.Doc.parse(header)? } catch { _ => return YamlInspectKind.ParseError }
+    let root_opt: Option<yaml.NodeId> = doc.doc_root(0u64)
+    if root_opt is .None {
+        return YamlInspectKind.Object { json: "{}".clone(), has_date: false }
+    }
+    let root: yaml.NodeId = root_opt ?? yaml.NodeId { idx: 0u32 }
+    if doc.kind(root) != yaml.NodeKind.Map {
+        return YamlInspectKind.NonObject
+    }
+    let conv: YamlConv = yaml_conv_node(doc, root)
+    YamlInspectKind.Object { json: conv.json, has_date: conv.has_date }
+}
+
+fn has_legacy_reference(text: str) -> bool {
+    let needle: str = "skill://"
+    let n: u64 = text.len()
+    let pos: u64 = 0u64
+    while pos + 8u64 <= n {
+        let idx_opt: Option<u64> = try { .Some(text.find_from(needle, pos)?) } catch { _ => .None }
+        if idx_opt is .None {
+            // Case-insensitive fallback: scan for s/S.
+            let low: str = lower_ascii(text)
+            let idx2: Option<u64> = try { .Some(low.find_from(needle, pos)?) } catch { _ => .None }
+            if idx2 is .None { return false }
+            let at: u64 = idx2 ?? n
+            if at + 8u64 + 36u64 <= n {
+                let ok: bool = true
+                for k in 0..36u64 {
+                    let b: u8 = text.byte(at + 8u64 + k)
+                    let good: bool = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') || b == '-'
+                    if !good { ok = false }
+                }
+                if ok {
+                    let after: u64 = at + 8u64 + 36u64
+                    let boundary: bool = if after >= n { true } else {
+                        let b: u8 = text.byte(after)
+                        !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') || b == '-' || b == '/')
+                    }
+                    if boundary { return true }
+                }
+            }
+            pos = at + 1u64
+        } else {
+            let at: u64 = idx_opt ?? n
+            if at + 8u64 + 36u64 <= n {
+                let ok: bool = true
+                for k in 0..36u64 {
+                    let b: u8 = text.byte(at + 8u64 + k)
+                    let good: bool = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') || b == '-'
+                    if !good { ok = false }
+                }
+                if ok {
+                    let after: u64 = at + 8u64 + 36u64
+                    let boundary: bool = if after >= n { true } else {
+                        let b: u8 = text.byte(after)
+                        !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') || b == '-' || b == '/')
+                    }
+                    if boundary { return true }
+                }
+            }
+            pos = at + 1u64
+        }
+    }
+    false
+}
+
+fn push_issue(mut issues: Vec<CompatIssue>, code: str, path: str, message: str, severity: str) {
+    issues.push(CompatIssue { code: code.clone(), path: path.clone(), message: message.clone(), severity: severity.clone() })
+}
+
+fn fm_has_key(v: view std.json.Value, key: str) -> bool {
+    v.get_view(key) is .Some(_)
+}
+
+fn fm_str_val(v: view std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(x) {
+        if x.as_str() is .Some(s) { return .Some(s.clone()) }
+    }
+    .None
+}
+
+fn fm_str_array_ok(v: view std.json.Value) -> bool {
+    if !v.is_array() { return false }
+    for i in 0..v.len() {
+        if v.at_view(i) is .Some(x) {
+            if x.as_str() is .None { return false }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+pub fn issues_json(issues: Vec<CompatIssue>) -> str {
+    let out: str = "["
+    for i in 0..issues.len() {
+        if i > 0u64 { out.push(",") }
+        let e: CompatIssue = issues[i]
+        out.push("{\"code\":${json_str(e.code)},\"path\":${json_str(e.path)},\"message\":${json_str(e.message)},\"severity\":${json_str(e.severity)}}")
+    }
+    out.push("]")
+    out
+}
+
+fn path_key(p: str) -> str {
+    lower_ascii(p)
+}
+
+fn path_sort(files: Vec<SkillFile>) -> Vec<SkillFile> {
+    // JS sort by UTF-16 code units; ASCII paths compare by bytes.
+    let out: Vec<SkillFile> = files.clone()
+    let n: u64 = out.len()
+    let a: u64 = 1u64
+    while a < n {
+        let key: SkillFile = out[a].clone()
+        let b: u64 = a
+        while b > 0u64 && key.path < out[b - 1u64].path {
+            let prev: SkillFile = out[b - 1u64].clone()
+            out[b] = prev
+            b -= 1u64
+        }
+        out[b] = key
+        a += 1u64
+    }
+    out
+}
+
+pub fn inspect_skill_package(reference_id: str, id: str, files_in: Vec<SkillFile>) -> InspectResult {
+    let files: Vec<SkillFile> = files_in.clone()
+    let issues: Vec<CompatIssue> = []
+    if !is_canonical_uuid(reference_id) {
+        push_issue(mut issues, "reference_id", "SKILL.md", "A stable UUID is required.", "error")
+    }
+    if files.len() > 512u64 {
+        push_issue(mut issues, "file_count", "", "Extension portability limit is 512 files.", "error")
+    }
+    let total_size: u64 = 0u64
+    for f in files { total_size += f.size }
+    if total_size > 16_777_216u64 {
+        push_issue(mut issues, "package_size", "", "Extension portability limit is 16 MiB.", "error")
+    }
+    let keys: Vec<str> = []
+    let key_meta: Vec<(str, str)> = [] // (normalized key, original path)
+    for f in files {
+        let valid: bool = is_valid_skill_path(f.path)
+        if !valid {
+            push_issue(mut issues, "file_path", f.path.clone(), "Invalid relative file path.", "error")
+        }
+        let key: str = path_key(f.path)
+        let dup: bool = false
+        for k in keys { if k == key { dup = true } }
+        if dup {
+            push_issue(mut issues, "duplicate_path", f.path.clone(), "Duplicate file path.", "error")
+        } else {
+            keys.push(key.clone())
+            key_meta.push((key.clone(), f.path.clone()))
+        }
+        let bytes_ok: bool = verified_file_bytes(f) is .Some(_)
+        if !bytes_ok {
+            push_issue(mut issues, "integrity", f.path.clone(), "Stored bytes do not match file digest, size or encoding.", "error")
+        }
+    }
+    for (key, orig) in key_meta {
+        let _ = orig
+        let parts: Vec<str> = key.split("/")
+        if parts.len() > 1u64 {
+            let prefix: str = ""
+            let found: bool = false
+            for n in 1u64..parts.len() {
+                if n > 1u64 { prefix.push("/") }
+                prefix.push(parts[n - 1u64])
+                for k2 in keys {
+                    if k2 == prefix { found = true; break }
+                }
+                if found { break }
+            }
+            if found {
+                push_issue(mut issues, "path_conflict", key.clone(), "A parent directory is also a file.", "error")
+            }
+        }
+    }
+    let main_opt: Option<SkillFile> = .None
+    for f in files { if f.path == "SKILL.md" { main_opt = .Some(f.clone()) } }
+    let fm_obj: std.json.Value = std.json.Value.parse("{}") ?? std.json.Value.Null
+    if main_opt is .None {
+        push_issue(mut issues, "missing_skill", "SKILL.md", "SKILL.md is required.", "error")
+    } else {
+        let main: SkillFile = match main_opt { .Some(f) => f, .None => SkillFile { path: "SKILL.md".clone(), content: "".clone(), sha256: "".clone(), size: 0u64, executable: false } }
+        let verified: Option<Vec<u8>> = verified_file_bytes(main)
+        if verified is .None {
+            push_issue(mut issues, "frontmatter_parse", "SKILL.md", "SKILL.md must be UTF-8 with valid YAML frontmatter; no legacy normalization is applied.", "error")
+        } else {
+            let bytes: Vec<u8> = verified ?? []
+            let text_opt: Option<str> = utf8_strict(bytes.view_of())
+            if text_opt is .None {
+                push_issue(mut issues, "frontmatter_parse", "SKILL.md", "SKILL.md must be UTF-8 with valid YAML frontmatter; no legacy normalization is applied.", "error")
+            } else {
+                let text: str = text_opt ?? ""
+                let header_opt: Option<(str, str)> = split_frontmatter(text)
+                if header_opt is .None {
+                    push_issue(mut issues, "frontmatter_parse", "SKILL.md", "SKILL.md must be UTF-8 with valid YAML frontmatter; no legacy normalization is applied.", "error")
+                } else {
+                    let parts_fm = header_opt
+                    let header: str = match parts_fm { .Some(p) => p.0, .None => "" }
+                    match yaml_inspect(header) {
+                        .ParseError => {
+                            push_issue(mut issues, "frontmatter_parse", "SKILL.md", "SKILL.md must be UTF-8 with valid YAML frontmatter; no legacy normalization is applied.", "error")
+                        }
+                        .NonObject => {
+                            push_issue(mut issues, "frontmatter_object", "SKILL.md", "Frontmatter must be a YAML mapping, not a scalar or sequence.", "error")
+                        }
+                        .Object { json, has_date } => {
+                            let parsed: Option<std.json.Value> = parse_value(json)
+                            if parsed is .Some(v) && v.is_object() {
+                                fm_obj = v
+                                if has_date {
+                                    push_issue(mut issues, "frontmatter_json", "SKILL.md", "Frontmatter must be losslessly representable as JSON.", "error")
+                                }
+                            } else {
+                                push_issue(mut issues, "frontmatter_json", "SKILL.md", "Frontmatter must be losslessly representable as JSON.", "error")
+                            }
+                        }
+                    }
+                }
+                if text_opt is .Some(txt) && has_legacy_reference(txt) {
+                    push_issue(mut issues, "legacy_reference", "SKILL.md", "Legacy UUID links require Skillbox tooling; native clients need canonical SKILL.md resource URIs.", "warning")
+                }
+            }
+        }
+    }
+    let fm: view std.json.Value = fm_obj
+    let name_ok: bool = if fm_has_key(fm, "name") && fm_str_val(fm, "name") is .Some(n) {
+        is_valid_name(n)
+    } else {
+        false
+    }
+    if !name_ok {
+        push_issue(mut issues, "name", "SKILL.md", "Name must be 1–64 lowercase alphanumeric/hyphen characters, without edge or consecutive hyphens.", "error")
+    } else {
+        let nm: str = fm_str_val(fm, "name") ?? ""
+        if nm != id {
+            push_issue(mut issues, "name_mismatch", "SKILL.md", "Frontmatter name must match the skill ID.", "error")
+        }
+    }
+    let desc_ok: bool = if fm_has_key(fm, "description") && fm_str_val(fm, "description") is .Some(d) {
+        d.trim().len() > 0u64 && utf16_len(d) <= 1024u64
+    } else {
+        false
+    }
+    if !desc_ok {
+        push_issue(mut issues, "description", "SKILL.md", "Description must be a non-empty string of at most 1024 characters.", "error")
+    }
+    if fm_has_key(fm, "compatibility") {
+        let ok: bool = if fm_str_val(fm, "compatibility") is .Some(c) {
+            c.len() > 0u64 && utf16_len(c) <= 500u64
+        } else {
+            false
+        }
+        if !ok {
+            push_issue(mut issues, "compatibility", "SKILL.md", "Compatibility must be a string of 1–500 characters.", "error")
+        }
+    }
+    if fm_has_key(fm, "license") {
+        if fm_str_val(fm, "license") is .None {
+            push_issue(mut issues, "license", "SKILL.md", "License must be a string.", "error")
+        }
+    }
+    if fm_has_key(fm, "allowed-tools") {
+        if fm_str_val(fm, "allowed-tools") is .None {
+            push_issue(mut issues, "allowed_tools", "SKILL.md", "Allowed tools must be a space-separated string; publication never grants execution permission.", "error")
+        }
+    }
+    if fm_has_key(fm, "metadata") {
+        let ok: bool = if fm.get_view("metadata") is .Some(mv) {
+            if mv.is_null() || !mv.is_object() || mv.is_array() {
+                false
+            } else {
+                let all_str: bool = true
+                for k in 0..mv.len() {
+                    if mv.at_view(k) is .Some(item) {
+                        if item.as_str() is .None { all_str = false }
+                    } else {
+                        all_str = false
+                    }
+                }
+                all_str
+            }
+        } else {
+            false
+        }
+        if !ok {
+            push_issue(mut issues, "metadata", "SKILL.md", "Metadata must be a map of string keys to string values.", "error")
+        }
+    }
+    let has_error: bool = false
+    for i in issues { if i.severity == "error" { has_error = true } }
+    let compatible: bool = !has_error
+    let issues_j: str = issues_json(issues)
+    if !compatible {
+        return InspectResult { compatible: false, issues, issues_json: issues_j, manifest: .None }
+    }
+    let uri: str = skill_resource_uri(reference_id, id, "SKILL.md".clone()) ?? ""
+    let sorted: Vec<SkillFile> = path_sort(files)
+    let res_j: str = "["
+    for i in 0..sorted.len() {
+        let f: SkillFile = sorted[i]
+        let furi: str = skill_resource_uri(reference_id, id, f.path.clone()) ?? ""
+        if i > 0u64 { res_j.push(",") }
+        res_j.push("{\"uri\":${json_str(furi)},\"digest\":\"sha256:${f.sha256}\",\"size\":${f.size}}")
+    }
+    res_j.push("]")
+    let fm_json: str = std.json.encode(fm_obj)
+    let manifest_json: str = "{\"uri\":${json_str(uri)},\"frontmatter\":${fm_json},\"resources\":${res_j}}"
+    let mname: str = fm_str_val(fm, "name") ?? ""
+    let mdesc: str = fm_str_val(fm, "description") ?? ""
+    InspectResult {
+        compatible: true,
+        issues,
+        issues_json: issues_j,
+        manifest: .Some(ManifestData { json: manifest_json, uri, name: mname, description: mdesc }),
+    }
+}

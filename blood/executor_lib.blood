@@ -1,0 +1,810 @@
+namespace skillbox_server
+
+pub struct ExecConfig {
+    pub endpoint: str,
+    pub bearer: Option<str>,
+    pub client_json: Option<str>,
+    pub tokens_json: Option<str>,
+    pub verifier: Option<str>,
+    pub state: Option<str>,
+    pub state_at: Option<u64>,
+    pub expires_at: Option<u64>,
+}
+
+pub struct UrlParts {
+    pub scheme: str,
+    pub origin: str,
+    pub hostport: str,
+    pub path: str,
+    pub query: str,
+}
+
+fn url_parse(raw: str) -> Option<UrlParts> {
+    let s: str = raw.trim()
+    let low: str = lower_ascii(s)
+    let scheme: str = if low.starts_with("https://") { "https".clone() } else if low.starts_with("http://") { "http".clone() } else { return .None }
+    let after: u64 = if scheme == "https" { 8u64 } else { 7u64 }
+    let rest: str = s[after..s.len()].clone()
+    if rest.contains("#") { return .None }
+    let qpos: u64 = rest.len()
+    for i in 0..rest.len() {
+        let b: u8 = rest.byte(i)
+        if b == '?' { qpos = i; break }
+    }
+    let before_q: str = rest[0..qpos].clone()
+    let query: str = if qpos < rest.len() { rest[qpos..rest.len()].clone() } else { "".clone() }
+    let slash: u64 = before_q.len()
+    for i in 0..before_q.len() {
+        if before_q.byte(i) == '/' { slash = i; break }
+    }
+    let raw_host: str = before_q[0..slash].clone()
+    if raw_host.len() == 0u64 || raw_host.contains("@") { return .None }
+    for i in 0..raw_host.len() {
+        let b: u8 = raw_host.byte(i)
+        if b <= 32u8 || b == '\\' { return .None }
+    }
+    let host_low: str = lower_ascii(raw_host)
+    let hostport: str = host_low.clone()
+    if scheme == "https" && hostport.ends_with(":443") { hostport = hostport[0..hostport.len() - 4u64].clone() }
+    if scheme == "http" && hostport.ends_with(":80") { hostport = hostport[0..hostport.len() - 3u64].clone() }
+    let raw_path: str = if slash < before_q.len() { before_q[slash..before_q.len()].clone() } else { "".clone() }
+    let path: str = if raw_path.len() == 0u64 { "/".clone() } else { raw_path }
+    for i in 0..path.len() {
+        let b: u8 = path.byte(i)
+        if b <= 32u8 || b == '\\' { return .None }
+    }
+    let origin: str = "${scheme}://${hostport}"
+    .Some(UrlParts { scheme, origin, hostport, path, query })
+}
+
+fn url_href(p: UrlParts) -> str {
+    "${p.origin}${p.path}${p.query}"
+}
+
+pub fn normalize_url_href(raw: str) -> Option<str> {
+    match url_parse(raw) {
+        .Some(p) => .Some(url_href(p)),
+        .None => .None,
+    }
+}
+
+fn form_encode(s: str) -> str {
+    let out: str = ""
+    let hex: str = "0123456789ABCDEF"
+    for i in 0..s.len() {
+        let b: u8 = s.byte(i)
+        let keep: bool = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '*' || b == '-' || b == '.' || b == '_'
+        if keep {
+            out.push(s[i..i + 1u64])
+        } else if b == ' ' {
+            out.push("+")
+        } else {
+            out.push("%")
+            let hi: u64 = b.to_u64() >> 4u64
+            let lo: u64 = b.to_u64() & 15u64
+            out.push(hex[hi..hi + 1u64])
+            out.push(hex[lo..lo + 1u64])
+        }
+    }
+    out
+}
+
+fn form_body(params: Vec<(str, str)>) -> str {
+    let out: str = ""
+    for i in 0..params.len() {
+        if i > 0u64 { out.push("&") }
+        out.push(form_encode(params[i].0))
+        out.push("=")
+        out.push(form_encode(params[i].1))
+    }
+    out
+}
+
+fn append_query(url: str, params: Vec<(str, str)>) -> str {
+    match url_parse(url) {
+        .None => url.clone(),
+        .Some(p) => {
+            let q: str = if p.query.len() > 0u64 { "${p.query}&${form_body(params)}" } else { "?${form_body(params)}" }
+            "${p.origin}${p.path}${q}"
+        }
+    }
+}
+
+pub fn exec_default() -> ExecConfig {
+    ExecConfig { endpoint: "".clone(), bearer: .None, client_json: .None, tokens_json: .None, verifier: .None, state: .None, state_at: .None, expires_at: .None }
+}
+
+fn exec_plain_json(cfg: ExecConfig) -> str {
+    let out: str = "{\"endpoint\":${json_str(cfg.endpoint)}"
+    if cfg.bearer is .Some(b) { out.push(",\"bearer\":${json_str(b)}") }
+    if cfg.client_json is .Some(c) { out.push(",\"client\":${c}") }
+    if cfg.tokens_json is .Some(t) { out.push(",\"tokens\":${t}") }
+    if cfg.verifier is .Some(v) { out.push(",\"verifier\":${json_str(v)}") }
+    if cfg.state is .Some(s) { out.push(",\"state\":${json_str(s)}") }
+    if cfg.state_at is .Some(n) { out.push(",\"stateAt\":${n}") }
+    if cfg.expires_at is .Some(n) { out.push(",\"expiresAt\":${n}") }
+    out.push("}")
+    out
+}
+
+fn exec_parse_plain(plain: str) -> Result<ExecConfig, ApiErr> {
+    let parsed: Option<std.json.Value> = parse_value(plain)
+    let root: std.json.Value = match parsed { .Some(v) => v, .None => return .Err(ApiErr.Internal) }
+    if !root.is_object() { return .Err(ApiErr.Internal) }
+    let endpoint: str = value_str(root, "endpoint") ?? ""
+    let bearer: Option<str> = value_str(root, "bearer")
+    let client_json: Option<str> = if root.get_view("client") is .Some(c) && c.is_object() { .Some(std.json.encode(c.to_owned())) } else { .None }
+    let tokens_json: Option<str> = if root.get_view("tokens") is .Some(t) && t.is_object() { .Some(std.json.encode(t.to_owned())) } else { .None }
+    let verifier: Option<str> = value_str(root, "verifier")
+    let state: Option<str> = value_str(root, "state")
+    let state_at: Option<u64> = if root.get_view("stateAt") is .Some(x) { x.as_u64() } else { .None }
+    let expires_at: Option<u64> = if root.get_view("expiresAt") is .Some(x) { x.as_u64() } else { .None }
+    .Ok(ExecConfig { endpoint, bearer, client_json, tokens_json, verifier, state, state_at, expires_at })
+}
+
+fn exec_read(mut c: pg.Conn) -> ExecConfig needs { std.sys.Net, std.sys.Poll, AppConfig, std.sys.Fs } fails { ApiErr } {
+    let r: pg.QueryResult = db_query(mut c, "SELECT value::text FROM workspace_settings WHERE id='executor'", [])?
+    if r.rows.len() == 0u64 { return exec_default() }
+    let plain: str = open_json(rt_text(r, 0u64, 0u64))?
+    match exec_parse_plain(plain) {
+        .Ok(cfg) => cfg,
+        .Err(e) => fail e,
+    }
+}
+
+fn exec_save(mut c: pg.Conn, cfg: ExecConfig) needs { std.sys.Net, std.sys.Poll, std.sys.Random, AppConfig, std.sys.Fs } fails { ApiErr } {
+    let sealed: str = seal_json(exec_plain_json(cfg))?
+    let _ = db_exec(mut c,
+        "INSERT INTO workspace_settings(id,value) VALUES ('executor',$1::jsonb) ON CONFLICT(id) DO UPDATE SET value=excluded.value",
+        [p_text(sealed)])?
+    ()
+}
+
+pub fn executor_settings_json(cfg: ExecConfig) -> str {
+    let authenticated: bool = cfg.tokens_json is .Some(_) || (cfg.bearer is .Some(b) && b.len() > 0u64)
+    let auth_method: str = if cfg.bearer is .Some(b) && b.len() > 0u64 {
+        "token".clone()
+    } else if cfg.tokens_json is .Some(_) {
+        "oauth".clone()
+    } else {
+        "none".clone()
+    }
+    "{\"endpoint\":${json_str(cfg.endpoint)},\"authenticated\":${json_bool(authenticated)},\"authMethod\":${json_str(auth_method)}}"
+}
+
+pub fn executor_settings_body(mut c: pg.Conn) -> str needs { std.sys.Net, std.sys.Poll, AppConfig, std.sys.Fs } fails { ApiErr } {
+    let cfg: ExecConfig = exec_read(mut c)?
+    executor_settings_json(cfg)
+}
+
+pub fn executor_configure_body(mut c: pg.Conn, body: view std.json.Value) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, AppConfig, std.sys.Fs } fails { ApiErr } {
+    if !body.is_object() { fail problem(400u16, "Invalid request") }
+    let endpoint_raw: str = match body.get_view("endpoint") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => {
+                if s.len() > 2048u64 { fail problem(400u16, "Invalid request") }
+                s.clone()
+            }
+            .None => fail problem(400u16, "Invalid request"),
+        },
+        .None => fail problem(400u16, "Invalid request"),
+    }
+    let trimmed_ep: str = endpoint_raw.trim()
+    if trimmed_ep.contains("#") {
+        fail problem(400u16, "Use an HTTPS MCP endpoint without credentials or query parameters")
+    }
+    let ep_low: str = lower_ascii(trimmed_ep.clone())
+    if ep_low.starts_with("http://") || ep_low.starts_with("https://") {
+        let after_scheme: u64 = if ep_low.starts_with("https://") { 8u64 } else { 7u64 }
+        let rest_ep: str = trimmed_ep[after_scheme..trimmed_ep.len()].clone()
+        let cut: u64 = rest_ep.len()
+        for k in 0..rest_ep.len() {
+            let b: u8 = rest_ep.byte(k)
+            if b == '/' || b == '?' || b == '#' { cut = k; break }
+        }
+        let authority: str = rest_ep[0..cut].clone()
+        if authority.contains("@") {
+            fail problem(400u16, "Use an HTTPS MCP endpoint without credentials or query parameters")
+        }
+    }
+    let parsed: Option<UrlParts> = url_parse(endpoint_raw.clone())
+    if parsed is .None { fail problem(400u16, "Invalid request") }
+    let parts: UrlParts = match parsed { .Some(p) => p, .None => fail problem(400u16, "Invalid request") }
+    if parts.scheme != "https" || parts.query.len() > 0u64 {
+        fail problem(400u16, "Use an HTTPS MCP endpoint without credentials or query parameters")
+    }
+    let href: str = url_href(parts)
+    let bearer_set: bool = body.get_view("bearer") is .Some(_)
+    let bearer_val: Option<str> = .None
+    if bearer_set {
+        let bv: view std.json.Value = body.get_view("bearer") ?? std.json.Value.Null
+        match bv.as_str() {
+            .Some(s) => {
+                if s.len() > 8192u64 { fail problem(400u16, "Invalid request") }
+                bearer_val = .Some(s.clone())
+            }
+            .None => fail problem(400u16, "Invalid request"),
+        }
+    }
+    let cur: ExecConfig = exec_read(mut c)?
+    let mut_cfg: ExecConfig = if cur.endpoint != href {
+        ExecConfig { endpoint: href.clone(), bearer: .None, client_json: .None, tokens_json: .None, verifier: .None, state: .None, state_at: .None, expires_at: .None }
+    } else {
+        ExecConfig { endpoint: cur.endpoint.clone(), bearer: cur.bearer.clone(), client_json: cur.client_json.clone(), tokens_json: cur.tokens_json.clone(), verifier: cur.verifier.clone(), state: cur.state.clone(), state_at: cur.state_at, expires_at: cur.expires_at }
+    }
+    if bearer_set {
+        match bearer_val {
+            .Some(b) => {
+                if b.len() > 0u64 { mut_cfg.bearer = .Some(b.clone()) } else { mut_cfg.bearer = .None }
+                mut_cfg.tokens_json = .None
+            }
+            .None => {}
+        }
+    }
+    exec_save(mut c, mut_cfg)?
+    executor_settings_json(mut_cfg)
+}
+
+pub fn executor_disconnect(mut c: pg.Conn) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, AppConfig, std.sys.Fs } fails { ApiErr } {
+    let cfg: ExecConfig = exec_read(mut c)?
+    let cleared: ExecConfig = ExecConfig { endpoint: cfg.endpoint, bearer: .None, client_json: .None, tokens_json: .None, verifier: .None, state: .None, state_at: .None, expires_at: .None }
+    exec_save(mut c, cleared)?
+    "{\"ok\":true}"
+}
+
+// ---------- OAuth / MCP helpers ----------
+
+const OAUTH_PROTOCOL_VERSION: str = "2025-11-25"
+
+fn get_json(url: str, accept: str) -> Result<std.json.Value, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let headers: Vec<(str, str)> = []
+    headers.push(("Accept".clone(), accept.clone()))
+    headers.push(("MCP-Protocol-Version".clone(), OAUTH_PROTOCOL_VERSION.clone()))
+    let r: Result<OutboundResponse, str> = outbound_request("GET".clone(), url, headers, .None, 1_000_000u64, 20_000u64)
+    match r {
+        .Err(e) => .Err(e),
+        .Ok(resp) => {
+            if resp.status < 200u16 || resp.status >= 300u16 { return .Err("HTTP ${resp.status}".clone()) }
+            match parse_value(resp.body) {
+                .Some(v) => .Ok(v),
+                .None => .Err("Invalid JSON".clone()),
+            }
+        }
+    }
+}
+
+pub struct AuthMeta {
+    pub authorization_endpoint: str,
+    pub token_endpoint: str,
+    pub registration_endpoint: Option<str>,
+    pub code_ok: bool,
+    pub challenge_methods_present: bool,
+    pub s256_ok: bool,
+}
+
+pub struct ProtectedMeta {
+    pub auth_server: Option<str>,
+    pub resource: Option<str>,
+    pub scope: Option<str>,
+}
+
+pub struct OAuthEnv {
+    pub auth_server: str,
+    pub meta: Option<AuthMeta>,
+    pub resource: str,
+    pub scope: str,
+}
+
+fn discover_protected(endpoint: str) -> Option<ProtectedMeta> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let parts: UrlParts = match url_parse(endpoint) { .Some(p) => p, .None => return .None }
+    let stripped: str = if parts.path.ends_with("/") && parts.path.len() > 1u64 { parts.path[0..parts.path.len() - 1u64].clone() } else { parts.path.clone() }
+    let urls: Vec<str> = []
+    if stripped == "/" {
+        urls.push("${parts.origin}/.well-known/oauth-protected-resource")
+    } else {
+        urls.push("${parts.origin}/.well-known/oauth-protected-resource${stripped}")
+        urls.push("${parts.origin}/.well-known/oauth-protected-resource")
+    }
+    for url in urls {
+        let res: Result<std.json.Value, str> = get_json(url, "application/json".clone())
+        if res is .Ok(root) {
+            let v: std.json.Value = match res { .Ok(x) => x, .Err(_) => continue }
+            if !v.is_object() { continue }
+            let auth_server: Option<str> = if v.get_view("authorization_servers") is .Some(arr) && arr.is_array() && arr.len() > 0u64 {
+                if arr.at_view(0u64) is .Some(first) && first.as_str() is .Some(s) { .Some(s.clone()) } else { .None }
+            } else { .None }
+            let resource: Option<str> = value_str(v, "resource")
+            let scope: Option<str> = if v.get_view("scopes_supported") is .Some(arr) && arr.is_array() {
+                let items: Vec<str> = []
+                for i in 0..arr.len() {
+                    if arr.at_view(i) is .Some(x) && x.as_str() is .Some(s) { items.push(s.clone()) }
+                }
+                if items.len() > 0u64 { .Some(std.text.join(items, " ")) } else { .None }
+            } else { .None }
+            return .Some(ProtectedMeta { auth_server, resource, scope })
+        }
+    }
+    .None
+}
+
+fn discover_auth_meta(auth_server_url: str) -> Option<AuthMeta> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let parts: UrlParts = match url_parse(auth_server_url) { .Some(p) => p, .None => return .None }
+    let path: str = parts.path.clone()
+    if path.len() > 1u64 && path.ends_with("/") { path = path[0..path.len() - 1u64].clone() }
+    let urls: Vec<str> = []
+    if path == "/" {
+        urls.push("${parts.origin}/.well-known/oauth-authorization-server")
+        urls.push("${parts.origin}/.well-known/openid-configuration")
+    } else {
+        urls.push("${parts.origin}/.well-known/oauth-authorization-server${path}")
+        urls.push("${parts.origin}/.well-known/openid-configuration${path}")
+        urls.push("${parts.origin}${path}/.well-known/openid-configuration")
+    }
+    for url in urls {
+        let res: Result<std.json.Value, str> = get_json(url, "application/json".clone())
+        if res is .Ok(root) {
+            let v: std.json.Value = match res { .Ok(x) => x, .Err(_) => continue }
+            if !v.is_object() { continue }
+            let auth_ep: Option<str> = value_str(v, "authorization_endpoint")
+            let tok_ep: Option<str> = value_str(v, "token_endpoint")
+            if auth_ep is .None || tok_ep is .None { continue }
+            let reg: Option<str> = value_str(v, "registration_endpoint")
+            let code_ok: bool = false
+            if v.get_view("response_types_supported") is .Some(rt) && rt.is_array() {
+                for i in 0..rt.len() {
+                    if rt.at_view(i) is .Some(x) && x.as_str() is .Some(s) && s == "code" { code_ok = true }
+                }
+            }
+            let methods_present: bool = false
+            let s256_ok: bool = false
+            if v.get_view("code_challenge_methods_supported") is .Some(cm) && cm.is_array() {
+                methods_present = true
+                for i in 0..cm.len() {
+                    if cm.at_view(i) is .Some(x) && x.as_str() is .Some(s) && s == "S256" { s256_ok = true }
+                }
+            }
+            return .Some(AuthMeta {
+                authorization_endpoint: auth_ep ?? "",
+                token_endpoint: tok_ep ?? "",
+                registration_endpoint: reg,
+                code_ok,
+                challenge_methods_present: methods_present,
+                s256_ok,
+            })
+        }
+    }
+    .None
+}
+
+fn executor_resource_alias_lookup(server_href: str) -> Option<str> needs { AppConfig } {
+    if app_env("SKILLBOX_EXECUTOR_RESOURCE_ALIASES") is .Some(raw) {
+        let parsed: Option<std.json.Value> = parse_value(raw)
+        let v: std.json.Value = match parsed { .Some(x) => x, .None => return .None }
+        if !v.is_object() { return .None }
+        if v.get_view(server_href) is .Some(x) && x.as_str() is .Some(s) {
+            return normalize_url_href(s)
+        }
+        return .None
+    }
+    .None
+}
+
+fn resolve_resource(endpoint: str, pm: Option<ProtectedMeta>) -> Result<(str, str), str> needs { AppConfig } {
+    let server: UrlParts = match url_parse(endpoint) { .Some(p) => p, .None => return .Err("Invalid endpoint".clone()) }
+    let default_href: str = url_href(server.clone())
+    let resource: str = match pm {
+        .Some(m) => {
+            match m.resource {
+                .Some(raw) => {
+                    let adv_opt: Option<UrlParts> = url_parse(raw.clone())
+                    if adv_opt is .None { return .Err("Invalid resource".clone()) }
+                    let adv: UrlParts = match adv_opt { .Some(p) => p, .None => return .Err("Invalid resource".clone()) }
+                    if adv.query.len() > 0u64 { return .Err("Invalid resource".clone()) }
+                    let adv_href: str = url_href(adv.clone())
+                    let allowed: bool = false
+                    if executor_resource_alias_lookup(default_href.clone()) is .Some(alias) && alias == adv_href { allowed = true }
+                    if !allowed && server.origin == adv.origin {
+                        let base: str = if adv.path.ends_with("/") && adv.path.len() > 1u64 { adv.path[0..adv.path.len() - 1u64].clone() } else if adv.path == "/" { "".clone() } else { adv.path.clone() }
+                        if base.len() == 0u64 || server.path == adv.path || server.path.starts_with("${base}/") { allowed = true }
+                    }
+                    if !allowed { return .Err("Resource mismatch".clone()) }
+                    adv_href
+                }
+                .None => default_href.clone(),
+            }
+        }
+        .None => default_href.clone(),
+    }
+    .Ok((resource, default_href))
+}
+
+fn oauth_env(endpoint: str) -> Result<OAuthEnv, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, AppConfig } {
+    let pm: Option<ProtectedMeta> = discover_protected(endpoint.clone())
+    let parts: UrlParts = match url_parse(endpoint.clone()) { .Some(p) => p, .None => return .Err("Invalid endpoint".clone()) }
+    let auth_server: str = if pm is .Some(m) && m.auth_server is .Some(s) { (m.auth_server ?? "").clone() } else { "${parts.origin}/" }
+    let meta: Option<AuthMeta> = discover_auth_meta(auth_server.clone())
+    let res_pair: Result<(str, str), str> = resolve_resource(endpoint.clone(), pm.clone())
+    let (resource, _) = match res_pair { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let scope: str = ""
+    if pm is .Some(m) && m.scope is .Some(sc) { scope = sc.clone() }
+    if scope.len() == 0u64 { scope = "openid profile email offline_access".clone() }
+    .Ok(OAuthEnv { auth_server, meta, resource, scope })
+}
+
+fn app_origin_value() -> str needs { AppConfig } {
+    app_env("SKILLBOX_ORIGIN") ?? "http://127.0.0.1:4791".clone()
+}
+
+fn jwt_client_field(client_json: str, field: str) -> Option<str> {
+    match parse_value(client_json) {
+        .Some(v) => {
+            if v.is_object() { value_str(v, field) } else { .None }
+        }
+        .None => .None,
+    }
+}
+
+fn register_client(cfg_env: OAuthEnv, scope: str, redirect: str) -> Result<str, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let reg_url: str = match cfg_env.meta {
+        .Some(m) => match m.registration_endpoint { .Some(u) => u, .None => return .Err("No registration endpoint".clone()) },
+        .None => {
+            match url_parse(cfg_env.auth_server.clone()) {
+                .Some(p) => "${p.origin}/register",
+                .None => return .Err("Invalid authorization server".clone()),
+            }
+        }
+    }
+    let body: str = "{\"client_name\":\"Skillbox\",\"scope\":${json_str(scope)},\"redirect_uris\":[${json_str(redirect)}],\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"response_types\":[\"code\"],\"token_endpoint_auth_method\":\"none\"}"
+    let headers: Vec<(str, str)> = [("Content-Type".clone(), "application/json".clone()), ("Accept".clone(), "application/json".clone())]
+    match outbound_request("POST".clone(), reg_url, headers, .Some(body), 1_000_000u64, 20_000u64) {
+        .Err(e) => .Err(e),
+        .Ok(resp) => {
+            if resp.status < 200u16 || resp.status >= 300u16 { return .Err("Registration failed".clone()) }
+            match parse_value(resp.body) {
+                .Some(v) => {
+                    if !v.is_object() { return .Err("Invalid registration response".clone()) }
+                    .Ok(std.json.encode(v))
+                }
+                .None => .Err("Invalid registration response".clone()),
+            }
+        }
+    }
+}
+
+fn now_ms_clock() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+fn token_request(token_url: str, params: Vec<(str, str)>, client_json: Option<str>, auth_methods: Vec<str>) -> Result<std.json.Value, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let p: Vec<(str, str)> = params.clone()
+    let headers: Vec<(str, str)> = [("Content-Type".clone(), "application/x-www-form-urlencoded".clone()), ("Accept".clone(), "application/json".clone())]
+    if client_json is .Some(cj) {
+        let cid: str = jwt_client_field(cj.clone(), "client_id") ?? ""
+        let csec: Option<str> = jwt_client_field(cj.clone(), "client_secret")
+        let method_client: Option<str> = jwt_client_field(cj.clone(), "token_endpoint_auth_method")
+        let use_method: str = match method_client {
+            .Some(m) => {
+                if (m == "client_secret_basic" || m == "client_secret_post" || m == "none") && (auth_methods.len() == 0u64 || vec_contains(auth_methods.clone(), m.clone())) { m.clone() } else if csec is .Some(_) && vec_contains(auth_methods.clone(), "client_secret_basic".clone()) { "client_secret_basic".clone() } else if csec is .Some(_) && vec_contains(auth_methods.clone(), "client_secret_post".clone()) { "client_secret_post".clone() } else { "none".clone() }
+            }
+            .None => {
+                if auth_methods.len() == 0u64 {
+                    if csec is .Some(_) { "client_secret_basic".clone() } else { "none".clone() }
+                } else if csec is .Some(_) && vec_contains(auth_methods.clone(), "client_secret_basic".clone()) { "client_secret_basic".clone() }
+                else if csec is .Some(_) && vec_contains(auth_methods.clone(), "client_secret_post".clone()) { "client_secret_post".clone() }
+                else { "none".clone() }
+            }
+        }
+        if use_method == "client_secret_basic" && csec is .Some(sec) {
+            let basic: str = base64_encode_std("${cid}:${sec}")
+            headers.push(("Authorization".clone(), "Basic ${basic}".clone()))
+        } else if use_method == "client_secret_post" && csec is .Some(sec) {
+            p.push(("client_id".clone(), cid.clone()))
+            p.push(("client_secret".clone(), sec.clone()))
+        } else {
+            p.push(("client_id".clone(), cid.clone()))
+        }
+    }
+    let body: str = form_body(p)
+    match outbound_request("POST".clone(), token_url, headers, .Some(body), 1_000_000u64, 20_000u64) {
+        .Err(e) => .Err(e),
+        .Ok(resp) => {
+            if resp.status < 200u16 || resp.status >= 300u16 { return .Err("Token request failed".clone()) }
+            match parse_value(resp.body) {
+                .Some(v) => {
+                    if !v.is_object() { return .Err("Invalid token response".clone()) }
+                    .Ok(v)
+                }
+                .None => .Err("Invalid token response".clone()),
+            }
+        }
+    }
+}
+
+fn tokens_expires_at(tokens: std.json.Value, now: u64) -> Option<u64> {
+    if tokens.get_view("expires_in") is .Some(x) {
+        if x.as_f64() is .Some(f) {
+            if f > 0.0f64 && f < 86_400_000.0f64 { return .Some(now + (f * 1000.0f64).to_u64()) }
+        }
+    }
+    .None
+}
+
+pub fn executor_authorize(mut c: pg.Conn, code: Option<str>, state_in: Option<str>) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, AppConfig, std.sys.Fs } fails { ApiErr } {
+    let cur: ExecConfig = exec_read(mut c)?
+    if cur.endpoint.len() == 0u64 { fail problem(400u16, "Set an Executor endpoint in Settings first") }
+    if code is .Some(the_code) {
+        let st: str = state_in ?? ""
+        if cur.state is .None || cur.state is .Some(s0) && s0 != st || cur.state_at is .None || now_ms_clock() - (cur.state_at ?? 0u64) > 600000u64 {
+            fail problem(400u16, "Authorization expired; connect again")
+        }
+        let env_res: Result<OAuthEnv, str> = oauth_env(cur.endpoint.clone())
+        if env_res is .Err(_) { fail problem(502u16, "Executor authorization failed. Check the endpoint and try connecting again.") }
+        let env: OAuthEnv = match env_res { .Ok(x) => x, .Err(_) => fail problem(502u16, "Executor authorization failed. Check the endpoint and try connecting again.") }
+        let token_url: str = match env.meta {
+            .Some(m) => m.token_endpoint,
+            .None => match url_parse(env.auth_server.clone()) { .Some(p) => "${p.origin}/token", .None => fail problem(502u16, "Executor authorization failed. Check the endpoint and try connecting again.") },
+        }
+        let verifier: str = cur.verifier ?? ""
+        if verifier.len() == 0u64 { fail problem(502u16, "Executor authorization failed. Check the endpoint and try connecting again.") }
+        let redirect: str = "${app_origin_value()}/api/executor/callback"
+        let params: Vec<(str, str)> = [
+            ("grant_type".clone(), "authorization_code".clone()),
+            ("code".clone(), the_code.clone()),
+            ("code_verifier".clone(), verifier.clone()),
+            ("redirect_uri".clone(), redirect.clone()),
+            ("resource".clone(), env.resource.clone()),
+        ]
+        let token_res: Result<std.json.Value, str> = token_request(token_url, params, cur.client_json.clone(), [])
+        let tokens: std.json.Value = match token_res {
+            .Ok(t) => t,
+            .Err(_) => fail problem(502u16, "Executor authorization failed. Check the endpoint and try connecting again."),
+        }
+        let mut_cfg: ExecConfig = ExecConfig { endpoint: cur.endpoint.clone(), bearer: .None, client_json: cur.client_json.clone(), tokens_json: .Some(std.json.encode(tokens.clone())), verifier: .None, state: .None, state_at: .None, expires_at: tokens_expires_at(tokens, now_ms_clock()) }
+        exec_save(mut c, mut_cfg)?
+        return "{\"connected\":true}".clone()
+    }
+    // Start a new OAuth authorization.
+    let random_hex: str = try {
+        let b: Vec<u8> = std.sys.Random.bytes(32u64)?
+        std.enc.hex_str(b.view_of())
+    } catch { _ => fail problem(502u16, "Executor authorization failed. Check the endpoint and try connecting again.") }
+    let mut_start: ExecConfig = ExecConfig { endpoint: cur.endpoint.clone(), bearer: .None, client_json: cur.client_json.clone(), tokens_json: cur.tokens_json.clone(), verifier: cur.verifier.clone(), state: .Some(random_hex.clone()), state_at: .Some(now_ms_clock()), expires_at: cur.expires_at }
+    exec_save(mut c, mut_start.clone())?
+    let env_res: Result<OAuthEnv, str> = oauth_env(cur.endpoint.clone())
+    if env_res is .Err(_) { fail problem(502u16, "Executor authorization failed. Check the endpoint and try connecting again.") }
+    let env: OAuthEnv = match env_res { .Ok(x) => x, .Err(_) => fail problem(502u16, "Executor authorization failed. Check the endpoint and try connecting again.") }
+    let redirect: str = "${app_origin_value()}/api/executor/callback"
+    let client_json: str = if cur.client_json is .Some(cj) {
+        cj
+    } else {
+        match register_client(env.clone(), env.scope.clone(), redirect.clone()) {
+            .Ok(j) => {
+                mut_start.client_json = .Some(j.clone())
+                exec_save(mut c, mut_start.clone())?
+                j
+            }
+            .Err(_) => fail problem(502u16, "Executor authorization failed. Check the endpoint and try connecting again."),
+        }
+    }
+    let client_id: str = jwt_client_field(client_json.clone(), "client_id") ?? ""
+    if client_id.len() == 0u64 { fail problem(502u16, "Executor authorization failed. Check the endpoint and try connecting again.") }
+    let auth_endpoint: str = match env.meta {
+        .Some(m) => {
+            if !m.code_ok { fail problem(502u16, "Executor authorization failed. Check the endpoint and try connecting again.") }
+            if m.challenge_methods_present && !m.s256_ok { fail problem(502u16, "Executor authorization failed. Check the endpoint and try connecting again.") }
+            m.authorization_endpoint
+        }
+        .None => match url_parse(env.auth_server.clone()) { .Some(p) => "${p.origin}/authorize", .None => fail problem(502u16, "Executor authorization failed. Check the endpoint and try connecting again.") },
+    }
+    let verifier: str = try { base64_encode_url(std.sys.Random.bytes(32u64)?.view_of()) } catch { _ => fail problem(502u16, "Executor authorization failed. Check the endpoint and try connecting again.") }
+    let verifier_hash: [u8; 32] = std.crypto.sha256(verifier.clone())
+    let challenge: str = base64_encode_url(verifier_hash)
+    mut_start.verifier = .Some(verifier.clone())
+    let mut_params: Vec<(str, str)> = [
+        ("response_type".clone(), "code".clone()),
+        ("client_id".clone(), client_id.clone()),
+        ("code_challenge".clone(), challenge.clone()),
+        ("code_challenge_method".clone(), "S256".clone()),
+        ("redirect_uri".clone(), redirect.clone()),
+        ("state".clone(), random_hex.clone()),
+        ("scope".clone(), env.scope.clone()),
+    ]
+    let url: str = append_query(auth_endpoint, mut_params)
+    mut_start.verifier = .Some(verifier)
+    exec_save(mut c, mut_start)?
+    "{\"url\":${json_str(url)}}"
+}
+
+fn parse_mcp_payload(body: str) -> Option<std.json.Value> {
+    let t: str = body.trim()
+    if t.len() == 0u64 { return .None }
+    if t.byte(0u64) == '{' { return parse_value(t.clone()) }
+    // SSE: pick the last data: line that parses.
+    let result: Option<std.json.Value> = .None
+    for raw in t.split("\n") {
+        let line: str = raw.trim()
+        if line.starts_with("data:") {
+            let payload: str = line[5u64..line.len()].trim().clone()
+            if payload.starts_with("{") {
+                if parse_value(payload) is .Some(v) { result = .Some(v) }
+            }
+        }
+    }
+    result
+}
+
+fn extract_access_token(tokens_json: str) -> Option<str> {
+    match parse_value(tokens_json) {
+        .Some(v) => value_str(v, "access_token"),
+        .None => .None,
+    }
+}
+
+fn exec_refresh_if_needed(mut c: pg.Conn, cfg: ExecConfig) -> Result<ExecConfig, ApiErr> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, AppConfig, std.sys.Fs } {
+    if cfg.tokens_json is .None || cfg.expires_at is .None { return .Ok(cfg.clone()) }
+    let now: u64 = now_ms_clock()
+    let exp: u64 = cfg.expires_at ?? 0u64
+    if now <= exp.saturating_sub(30_000u64) { return .Ok(cfg.clone()) }
+    let tokens_str: str = cfg.tokens_json ?? ""
+    let refresh_opt: Option<str> = match parse_value(tokens_str) { .Some(v) => value_str(v, "refresh_token"), .None => .None }
+    let refresh_token: str = match refresh_opt { .Some(x) => x, .None => return .Err(problem(502u16, "Could not read Executor connections. Connect in Settings or check the endpoint.")) }
+    let env_res: Result<OAuthEnv, str> = oauth_env(cfg.endpoint.clone())
+    let env: OAuthEnv = match env_res { .Ok(x) => x, .Err(_) => return .Err(problem(502u16, "Could not read Executor connections. Connect in Settings or check the endpoint.")) }
+    let token_url: str = match env.meta { .Some(m) => m.token_endpoint, .None => match url_parse(env.auth_server.clone()) { .Some(p) => "${p.origin}/token", .None => return .Err(problem(502u16, "Could not read Executor connections. Connect in Settings or check the endpoint.")) } }
+    let params: Vec<(str, str)> = [
+        ("grant_type".clone(), "refresh_token".clone()),
+        ("refresh_token".clone(), refresh_token.clone()),
+        ("resource".clone(), env.resource.clone()),
+    ]
+    let tok_res: Result<std.json.Value, str> = token_request(token_url, params, cfg.client_json.clone(), [])
+    let tok: std.json.Value = match tok_res { .Ok(v) => v, .Err(_) => return .Err(problem(502u16, "Could not read Executor connections. Connect in Settings or check the endpoint.")) }
+    // Preserve refresh token if the server did not rotate it.
+    let new_refresh: Option<str> = value_str(tok, "refresh_token")
+    let mut_tok_json: str = if new_refresh is .None {
+        // Insert refresh_token into tokens object JSON if missing.
+        let enc: str = std.json.encode(tok.clone())
+        if enc.len() >= 2u64 {
+            "${enc[0..enc.len() - 1u64]},\"refresh_token\":${json_str(refresh_token)}}"
+        } else { enc }
+    } else { std.json.encode(tok.clone()) }
+    let mut_out: ExecConfig = ExecConfig { endpoint: cfg.endpoint.clone(), bearer: cfg.bearer.clone(), client_json: cfg.client_json.clone(), tokens_json: .Some(mut_tok_json), verifier: cfg.verifier.clone(), state: cfg.state.clone(), state_at: cfg.state_at, expires_at: tokens_expires_at(tok, now) }
+    let saved: Result<(), ApiErr> = try { exec_save(mut c, mut_out.clone())?; .Ok(()) } catch { e => .Err(e) }
+    if saved is .Err(e) { return .Err(e) }
+    .Ok(mut_out)
+}
+
+pub fn executor_catalog_body(mut c: pg.Conn, refresh: bool) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, AppConfig, std.sys.Fs } fails { ApiErr } {
+    let _ = refresh
+    let cur: ExecConfig = exec_read(mut c)?
+    if cur.bearer is .None && cur.tokens_json is .None {
+        fail problem(401u16, "Connect Executor in Settings first")
+    }
+    let cfg: ExecConfig = match exec_refresh_if_needed(mut c, cur) {
+        .Ok(x) => x,
+        .Err(e) => fail e,
+    }
+    let bearer_val: Option<str> = match cfg.bearer { .Some(b) => .Some(b.clone()), .None => .None }
+    let token: str = match bearer_val {
+        .Some(b) => b,
+        .None => extract_access_token(cfg.tokens_json ?? "") ?? "",
+    }
+    if token.len() == 0u64 {
+        fail problem(502u16, "Could not read Executor connections. Connect in Settings or check the endpoint.")
+    }
+    let base_headers: Vec<(str, str)> = [
+        ("Content-Type".clone(), "application/json".clone()),
+        ("Accept".clone(), "application/json, text/event-stream".clone()),
+        ("Authorization".clone(), "Bearer ${token}".clone()),
+    ]
+    let init_body: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"${OAUTH_PROTOCOL_VERSION}\",\"capabilities\":{},\"clientInfo\":{\"name\":\"skillbox\",\"version\":\"0.1.0\"}}}"
+    let init_res: Result<OutboundResponse, str> = outbound_request("POST".clone(), cfg.endpoint.clone(), base_headers.clone(), .Some(init_body), 1_000_000u64, 25_000u64)
+    let init_resp: OutboundResponse = match init_res { .Ok(r) => r, .Err(_) => fail problem(502u16, "Could not read Executor connections. Connect in Settings or check the endpoint.") }
+    if init_resp.status < 200u16 || init_resp.status >= 300u16 { fail problem(502u16, "Could not read Executor connections. Connect in Settings or check the endpoint.") }
+    let session: Option<str> = init_resp.mcp_session_id
+    let session_headers: Vec<(str, str)> = base_headers.clone()
+    if session is .Some(sid) { session_headers.push(("Mcp-Session-Id".clone(), sid.clone())) }
+    let notif_body: str = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+    let _ = outbound_request("POST".clone(), cfg.endpoint.clone(), session_headers.clone(), .Some(notif_body), 1_000_000u64, 25_000u64)
+    let code: str = "const r=await tools.executor.coreTools.connections.list({}); if(!r.ok) return {error:r.error.code}; return r.data.connections.map(c=>({integration:c.integration,status:c.lastHealth?.status,checkedAt:c.lastHealth?.checkedAt}));"
+    let call_body: str = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"execute\",\"arguments\":{\"code\":${json_str(code)}}}}"
+    let call_res: Result<OutboundResponse, str> = outbound_request("POST".clone(), cfg.endpoint.clone(), session_headers, .Some(call_body), 4_000_000u64, 25_000u64)
+    let call_resp: OutboundResponse = match call_res { .Ok(r) => r, .Err(_) => fail problem(502u16, "Could not read Executor connections. Connect in Settings or check the endpoint.") }
+    if call_resp.status < 200u16 || call_resp.status >= 300u16 { fail problem(502u16, "Could not read Executor connections. Connect in Settings or check the endpoint.") }
+    let payload: std.json.Value = match parse_mcp_payload(call_resp.body) { .Some(v) => v, .None => fail problem(502u16, "Could not read Executor connections. Connect in Settings or check the endpoint.") }
+    let result_v: view std.json.Value = match payload.get_view("result") { .Some(r) => r, .None => fail problem(502u16, "Could not read Executor connections. Connect in Settings or check the endpoint.") }
+    if result_v.get_view("isError") is .Some(x) && x.as_bool() is .Some(true) { fail problem(502u16, "Could not read Executor connections. Connect in Settings or check the endpoint.") }
+    let text_joined: str = ""
+    if result_v.get_view("content") is .Some(blocks) && blocks.is_array() {
+        for i in 0..blocks.len() {
+            if blocks.at_view(i) is .Some(b) {
+                if b.get_view("type") is .Some(t) && t.as_str() is .Some(ts) && ts == "text" {
+                    if b.get_view("text") is .Some(tv) && tv.as_str() is .Some(s) { text_joined.push(s.clone()) }
+                }
+            }
+        }
+    }
+    if text_joined.len() == 0u64 { fail problem(502u16, "Could not read Executor connections. Connect in Settings or check the endpoint.") }
+    let parsed_json: std.json.Value = match parse_value(text_joined) { .Some(v) => v, .None => fail problem(502u16, "Could not read Executor connections. Connect in Settings or check the endpoint.") }
+    let mut_inner: std.json.Value = parsed_json.clone()
+    if parsed_json.is_object() && parsed_json.get_view("result") is .Some(rv) {
+        if rv.as_str() is .Some(rs) {
+            match parse_value(rs.clone()) {
+                .Some(v2) => mut_inner = v2,
+                .None => fail problem(502u16, "Could not read Executor connections. Connect in Settings or check the endpoint."),
+            }
+        } else {
+            mut_inner = rv.to_owned()
+        }
+    }
+    if !mut_inner.is_array() { fail problem(502u16, "Could not read Executor connections. Connect in Settings or check the endpoint.") }
+    // Group by integration.
+    let ids: Vec<str> = []
+    let counts: Vec<u64> = []
+    let statuses: Vec<Vec<str>> = []
+    let checked: Vec<u64> = []
+    for i in 0..mut_inner.len() {
+        let item: view std.json.Value = match mut_inner.at_view(i) { .Some(x) => x, .None => continue }
+        if !item.is_object() { continue }
+        let integ: Option<str> = value_str(item, "integration")
+        if integ is .None { continue }
+        let id: str = integ ?? ""
+        let st: str = value_str(item, "status") ?? "".clone()
+        let ca: u64 = if item.get_view("checkedAt") is .Some(x) && x.as_u64() is .Some(n) { n } else { 0u64 }
+        let pos: i64 = -1i64
+        for j in 0..ids.len() {
+            if ids[j] == id { pos = j.to_i64() }
+        }
+        if pos < 0i64 {
+            ids.push(id.clone())
+            counts.push(1u64)
+            let sts: Vec<str> = []
+            if st.len() > 0u64 { sts.push(st.clone()) }
+            statuses.push(sts)
+            checked.push(ca)
+        } else {
+            let p: u64 = pos.to_u64()
+            counts[p] += 1u64
+            if st.len() > 0u64 { statuses[p].push(st.clone()) }
+            if ca > checked[p] { checked[p] = ca }
+        }
+    }
+    // Sort groups by id.
+    let n: u64 = ids.len()
+    let a: u64 = 1u64
+    while a < n {
+        let k_id: str = ids[a].clone()
+        let k_cnt: u64 = counts[a]
+        let k_sts: Vec<str> = statuses[a].clone()
+        let k_chk: u64 = checked[a]
+        let b: u64 = a
+        while b > 0u64 && k_id < ids[b - 1u64] {
+            ids[b] = ids[b - 1u64].clone()
+            counts[b] = counts[b - 1u64]
+            statuses[b] = statuses[b - 1u64].clone()
+            checked[b] = checked[b - 1u64]
+            b -= 1u64
+        }
+        ids[b] = k_id
+        counts[b] = k_cnt
+        statuses[b] = k_sts
+        checked[b] = k_chk
+        a += 1u64
+    }
+    let items_json: str = "["
+    for i in 0..ids.len() {
+        if i > 0u64 { items_json.push(",") }
+        let healthy: bool = false
+        let degraded: bool = false
+        let unhealthy: bool = false
+        for s in statuses[i] {
+            if s == "healthy" { healthy = true }
+            if s == "degraded" { degraded = true }
+            if s == "unhealthy" { unhealthy = true }
+        }
+        let status: str = if healthy { "healthy".clone() } else if degraded { "degraded".clone() } else if unhealthy { "unhealthy".clone() } else { "unknown".clone() }
+        items_json.push("{\"id\":${json_str(ids[i])},\"status\":${json_str(status)},\"connections\":${counts[i]},\"checkedAt\":${checked[i]}}")
+    }
+    items_json.push("]")
+    let now: u64 = now_ms_clock()
+    "{\"checkedAt\":${now},\"items\":${items_json}}"
+}

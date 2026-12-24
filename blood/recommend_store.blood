@@ -1,0 +1,161 @@
+namespace skillbox_server
+
+pub struct RecCacheEntry {
+    pub key: str,
+    pub expires: u64,
+    pub scores: Vec<f64>,
+}
+
+pub struct RecBudget {
+    pub scope: str,
+    pub expires: u64,
+    pub count: u64,
+}
+
+pub struct RecState {
+    pub cache: Vec<RecCacheEntry>,
+    pub budgets: Vec<RecBudget>,
+    pub active: u64,
+    pub cooldown_until: u64,
+    pub imports_active: u64,
+    pub import_starts: Vec<u64>,
+    pub login_fails: Vec<u64>,
+}
+
+pub shareable service RecommendStore {
+    fn cache_get(key: str, now: u64) -> Option<Vec<f64>>;
+    fn cache_put(key: str, now: u64, scores: Vec<f64>);
+    fn begin_eval(scope: str, now: u64) -> u8;
+    fn end_eval();
+    fn cooldown_set(until: u64);
+    fn import_begin(now: u64) -> bool;
+    fn import_end();
+    fn login_allowed(now: u64) -> bool;
+    fn login_fail(now: u64);
+}
+
+fn rec_release(move state: std.sync.Shared<std.sync.Mutex<RecState>>) {
+    std.sync.Shared.release_mutex<RecState>(move state)
+}
+
+pub layer RecommendStoreLive: RecommendStore {
+    let state: std.sync.Shared<std.sync.Mutex<RecState>> = std.sync.Shared.new_mutex<RecState>(RecState { cache: [], budgets: [], active: 0u64, cooldown_until: 0u64, imports_active: 0u64, import_starts: [], login_fails: [] })
+    defer rec_release(move state)
+
+    fn cache_get(key: str, now: u64) -> Option<Vec<f64>> {
+        std.sync.Shared.with_mutex<RecState, Option<Vec<f64>>>(state, |mut s: RecState| -> Option<Vec<f64>> {
+            let keep: Vec<RecCacheEntry> = []
+            for e in s.cache {
+                if e.expires > now { keep.push(e.clone()) }
+            }
+            s.cache = keep
+            for e in s.cache {
+                if e.key == key { return .Some(e.scores.clone()) }
+            }
+            .None
+        })
+    }
+
+    fn cache_put(key: str, now: u64, scores: Vec<f64>) {
+        std.sync.Shared.with_mutex<RecState, ()>(state, |mut s: RecState| -> () {
+            let keep: Vec<RecCacheEntry> = []
+            for e in s.cache {
+                if e.expires > now && e.key != key { keep.push(e.clone()) }
+            }
+            s.cache = keep
+            if s.cache.len() >= 128u64 {
+                s.cache = s.cache.slice(1u64, s.cache.len())
+            }
+            s.cache.push(RecCacheEntry { key: key.clone(), expires: now + 300_000u64, scores: scores.clone() })
+            ()
+        })
+    }
+
+    fn begin_eval(scope: str, now: u64) -> u8 {
+        std.sync.Shared.with_mutex<RecState, u8>(state, |mut s: RecState| -> u8 {
+            let keep: Vec<RecBudget> = []
+            for b in s.budgets {
+                if b.expires > now { keep.push(b.clone()) }
+            }
+            s.budgets = keep
+            if s.cooldown_until > now { return 1u8 }
+            if s.active >= 2u64 { return 2u8 }
+            let found: bool = false
+            let bi: u64 = 0u64
+            while bi < s.budgets.len() {
+                if s.budgets[bi].scope == scope {
+                    if s.budgets[bi].count >= 10u64 { return 1u8 }
+                    let nc: u64 = s.budgets[bi].count + 1u64
+                    s.budgets[bi].count = nc
+                    found = true
+                    break
+                }
+                bi += 1u64
+            }
+            if !found {
+                if s.budgets.len() >= 256u64 { return 2u8 }
+                s.budgets.push(RecBudget { scope: scope.clone(), expires: now + 60_000u64, count: 1u64 })
+            }
+            s.active += 1u64
+            0u8
+        })
+    }
+
+    fn end_eval() {
+        std.sync.Shared.with_mutex<RecState, ()>(state, |mut s: RecState| -> () {
+            if s.active > 0u64 { s.active -= 1u64 }
+            ()
+        })
+    }
+
+    fn cooldown_set(until: u64) {
+        std.sync.Shared.with_mutex<RecState, ()>(state, |mut s: RecState| -> () {
+            if until > s.cooldown_until { s.cooldown_until = until }
+            ()
+        })
+    }
+
+    fn import_begin(now: u64) -> bool {
+        std.sync.Shared.with_mutex<RecState, bool>(state, |mut s: RecState| -> bool {
+            let keep: Vec<u64> = []
+            for t in s.import_starts {
+                if now >= t && now - t < 60_000u64 { keep.push(t) }
+            }
+            s.import_starts = keep
+            if s.imports_active >= 2u64 || s.import_starts.len() >= 12u64 { return false }
+            s.imports_active += 1u64
+            s.import_starts.push(now)
+            true
+        })
+    }
+
+    fn import_end() {
+        std.sync.Shared.with_mutex<RecState, ()>(state, |mut s: RecState| -> () {
+            if s.imports_active > 0u64 { s.imports_active -= 1u64 }
+            ()
+        })
+    }
+
+    fn login_allowed(now: u64) -> bool {
+        std.sync.Shared.with_mutex<RecState, bool>(state, |mut s: RecState| -> bool {
+            let keep: Vec<u64> = []
+            for t in s.login_fails {
+                if now >= t && now - t < 60_000u64 { keep.push(t) }
+            }
+            s.login_fails = keep
+            s.login_fails.len() < 10u64
+        })
+    }
+
+    fn login_fail(now: u64) {
+        std.sync.Shared.with_mutex<RecState, ()>(state, |mut s: RecState| -> () {
+            let keep: Vec<u64> = []
+            for t in s.login_fails {
+                if now >= t && now - t < 60_000u64 { keep.push(t) }
+            }
+            s.login_fails = keep
+            s.login_fails.push(now)
+            ()
+        })
+    }
+}
